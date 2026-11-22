@@ -37,7 +37,7 @@ fn main() -> ExitCode {
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("nexus-tool: {e}");
+            eprintln!("nexus-cli: {e}");
             ExitCode::from(e.exit_code())
         }
     }

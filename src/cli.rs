@@ -15,14 +15,14 @@ mod tests {
 
     #[test]
     fn parses_text() {
-        let c = Cli::try_parse_from(["nexus-tool", "--text", "hi there"]).unwrap();
+        let c = Cli::try_parse_from(["nexus-cli", "--text", "hi there"]).unwrap();
         assert_eq!(c.text, "hi there");
-        let c = Cli::try_parse_from(["nexus-tool", "-t", "x"]).unwrap();
+        let c = Cli::try_parse_from(["nexus-cli", "-t", "x"]).unwrap();
         assert_eq!(c.text, "x");
     }
 
     #[test]
     fn text_required() {
-        assert!(Cli::try_parse_from(["nexus-tool"]).is_err());
+        assert!(Cli::try_parse_from(["nexus-cli"]).is_err());
     }
 }
