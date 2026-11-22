@@ -1,3 +1,4 @@
+mod dwrite;
 mod gdi;
 mod hid;
 

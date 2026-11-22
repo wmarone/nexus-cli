@@ -1,4 +1,4 @@
-//! Text via GDI, using the system UI font. Draws straight into a 32bpp DIB.
+//! Text via GDI (fallback when DirectWrite is unavailable), using the system UI font. Draws straight into a 32bpp DIB.
 
 use std::ptr::{null, null_mut};
 
@@ -40,6 +40,11 @@ impl<T: Copy> Drop for Gdi<T> {
 
 impl TextRasterizer for SystemText {
     fn draw(&mut self, text: &str, style: &TextStyle, fb: &mut Framebuffer) -> Result<(), PlatformError> {
+        // Prefer DirectWrite (full color emoji); GDI is monochrome-only.
+        match super::dwrite::draw(&self.face, text, style, fb) {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!("nexus-cli: DirectWrite failed, falling back to GDI: {e}"),
+        }
         fb.clear(style.bg);
         let (w, h) = (Framebuffer::WIDTH as i32, Framebuffer::HEIGHT as i32);
         unsafe {
