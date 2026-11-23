@@ -32,7 +32,7 @@ use windows::core::{Interface, PCWSTR, Result as WinResult};
 
 use crate::error::PlatformError;
 use crate::framebuffer::{Framebuffer, Rgb};
-use crate::text::TextStyle;
+use crate::text::{TextLayer, TextStyle};
 
 fn err(op: &str, e: windows::core::Error) -> PlatformError {
     PlatformError::Font(format!("{op}: {e}"))
@@ -65,7 +65,9 @@ fn create_d3d_device() -> WinResult<ID3D11Device> {
 }
 
 /// `face` is a NUL-terminated UTF-16 font family name.
-pub fn draw(face: &[u16], text: &str, style: &TextStyle, fb: &mut Framebuffer) -> Result<(), PlatformError> {
+/// Renders onto a transparent layer (premultiplied alpha, as Direct2D produces).
+pub fn draw(face: &[u16], text: &str, style: &TextStyle) -> Result<TextLayer, PlatformError> {
+    let mut layer = TextLayer::transparent();
     let (w, h) = (Framebuffer::WIDTH as u32, Framebuffer::HEIGHT as u32);
 
     // Debug aid: NEXUS_FONT overrides the font family (e.g. "Segoe UI Emoji").
@@ -131,7 +133,7 @@ pub fn draw(face: &[u16], text: &str, style: &TextStyle, fb: &mut Framebuffer) -
         let wide: Vec<u16> = text.encode_utf16().collect();
         let layout = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
         ctx.BeginDraw();
-        ctx.Clear(Some(&color(style.bg)));
+        ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         ctx.DrawText(
             &wide,
             &format,
@@ -150,15 +152,12 @@ pub fn draw(face: &[u16], text: &str, style: &TextStyle, fb: &mut Framebuffer) -
         staging.CopyFromBitmap(None, &target, None).map_err(|e| err("CopyFromBitmap", e))?;
         let mapped = staging.Map(D2D1_MAP_OPTIONS_READ).map_err(|e| err("Map", e))?;
         let row_bytes = Framebuffer::STRIDE;
-        let dst = fb.as_bytes_mut();
+        let dst = layer.data_mut();
         for y in 0..h as usize {
             let src = std::slice::from_raw_parts(mapped.bits.add(y * mapped.pitch as usize), row_bytes);
             dst[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src);
         }
         let _ = staging.Unmap();
     }
-    for px in fb.as_bytes_mut().chunks_exact_mut(4) {
-        px[3] = 0xFF;
-    }
-    Ok(())
+    Ok(layer)
 }

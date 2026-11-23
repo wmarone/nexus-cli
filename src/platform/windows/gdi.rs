@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::error::PlatformError;
 use crate::framebuffer::Framebuffer;
-use crate::text::{TextRasterizer, TextStyle};
+use crate::text::{TextLayer, TextRasterizer, TextStyle};
 
 pub struct SystemText {
     face: [u16; 32],
@@ -39,13 +39,13 @@ impl<T: Copy> Drop for Gdi<T> {
 }
 
 impl TextRasterizer for SystemText {
-    fn draw(&mut self, text: &str, style: &TextStyle, fb: &mut Framebuffer) -> Result<(), PlatformError> {
+    fn draw(&mut self, text: &str, style: &TextStyle) -> Result<TextLayer, PlatformError> {
         // Prefer DirectWrite (full color emoji); GDI is monochrome-only.
-        match super::dwrite::draw(&self.face, text, style, fb) {
-            Ok(()) => return Ok(()),
+        match super::dwrite::draw(&self.face, text, style) {
+            Ok(layer) => return Ok(layer),
             Err(e) => eprintln!("nexus-cli: DirectWrite failed, falling back to GDI: {e}"),
         }
-        fb.clear(style.bg);
+        let mut layer = TextLayer::transparent();
         let (w, h) = (Framebuffer::WIDTH as i32, Framebuffer::HEIGHT as i32);
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
@@ -67,8 +67,9 @@ impl TextRasterizer for SystemText {
                 return Err(PlatformError::Font("CreateDIBSection failed".into()));
             }
             let _bmp = Gdi(bmp, DeleteObject_);
-            let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, fb.as_bytes().len());
-            pixels.copy_from_slice(fb.as_bytes()); // background
+            // The DIB starts zeroed (black). Text is drawn white on it, and the
+            // resulting intensity is the glyph coverage.
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, Framebuffer::STRIDE * Framebuffer::HEIGHT);
 
             let font = CreateFontW(
                 -(style.px_height as i32), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
@@ -83,8 +84,7 @@ impl TextRasterizer for SystemText {
             let old_bmp = SelectObject(dc, bmp);
             let old_font = SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT as i32);
-            let crate::framebuffer::Rgb(r, g, b) = style.fg;
-            SetTextColor(dc, r as u32 | (g as u32) << 8 | (b as u32) << 16);
+            SetTextColor(dc, 0x00FF_FFFF);
 
             let wide: Vec<u16> = text.encode_utf16().collect();
             let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
@@ -96,13 +96,16 @@ impl TextRasterizer for SystemText {
             SelectObject(dc, old_font);
             SelectObject(dc, old_bmp);
 
-            fb.as_bytes_mut().copy_from_slice(pixels);
-        }
-        for px in fb.as_bytes_mut().chunks_exact_mut(4) {
-            px[3] = 0xFF; // GDI leaves alpha at 0
+            // Coverage -> premultiplied foreground color with that alpha.
+            let crate::framebuffer::Rgb(r, g, b) = style.fg;
+            for (out, src) in layer.data_mut().chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+                let cov = src[1] as u32; // grayscale AA: any channel works
+                let pm = |c: u8| ((c as u32 * cov + 127) / 255) as u8;
+                out.copy_from_slice(&[pm(b), pm(g), pm(r), cov as u8]);
+            }
         }
         let _ = null::<u8>();
-        Ok(())
+        Ok(layer)
     }
 }
 

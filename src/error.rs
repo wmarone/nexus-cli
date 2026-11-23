@@ -9,6 +9,8 @@ pub enum PlatformError {
     Timeout(&'static str),
     Font(String),
     Unsupported(&'static str),
+    /// Unreadable, unsupported or oversized image/animation file.
+    Media(String),
     Other(String),
 }
 
@@ -21,6 +23,7 @@ impl fmt::Display for PlatformError {
             Self::Timeout(op) => write!(f, "{op} timed out"),
             Self::Font(m) => write!(f, "text rendering failed: {m}"),
             Self::Unsupported(m) => write!(f, "not supported on this platform yet: {m}"),
+            Self::Media(m) => write!(f, "{m}"),
             Self::Other(m) => write!(f, "{m}"),
         }
     }
@@ -35,6 +38,7 @@ impl PlatformError {
             Self::DeviceNotFound => 3,
             Self::AccessDenied | Self::Io { .. } | Self::Timeout(_) | Self::Other(_) => 4,
             Self::Font(_) | Self::Unsupported(_) => 5,
+            Self::Media(_) => 6,
         }
     }
 }

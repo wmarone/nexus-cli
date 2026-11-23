@@ -50,19 +50,26 @@ impl Framebuffer {
 
     /// 32-bit BMP (bottom-up), for inspecting output without a device.
     pub fn to_bmp(&self) -> Vec<u8> {
-        let size = 54 + self.data.len();
+        bmp_from_bgra(&self.data)
+    }
+}
+
+/// Encode a full BGRA frame (`NEXUS_FRAME_BYTES`) as a bottom-up 32-bit BMP.
+pub fn bmp_from_bgra(data: &[u8]) -> Vec<u8> {
+    {
+        let size = 54 + data.len();
         let mut out = Vec::with_capacity(size);
         out.extend_from_slice(b"BM");
         out.extend_from_slice(&(size as u32).to_le_bytes());
         out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(&54u32.to_le_bytes());
         out.extend_from_slice(&40u32.to_le_bytes());
-        out.extend_from_slice(&(Self::WIDTH as i32).to_le_bytes());
-        out.extend_from_slice(&(Self::HEIGHT as i32).to_le_bytes());
+        out.extend_from_slice(&(Framebuffer::WIDTH as i32).to_le_bytes());
+        out.extend_from_slice(&(Framebuffer::HEIGHT as i32).to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
         out.extend_from_slice(&32u16.to_le_bytes());
         out.extend_from_slice(&[0; 24]);
-        for row in self.data.chunks_exact(Self::STRIDE).rev() {
+        for row in data.chunks_exact(Framebuffer::STRIDE).rev() {
             out.extend_from_slice(row);
         }
         out

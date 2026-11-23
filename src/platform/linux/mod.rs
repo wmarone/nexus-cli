@@ -1,8 +1,7 @@
 //! Placeholder: Linux support (hidraw + system fonts) comes later.
 
 use crate::error::PlatformError;
-use crate::framebuffer::Framebuffer;
-use crate::text::{TextRasterizer, TextStyle};
+use crate::text::{TextLayer, TextRasterizer, TextStyle};
 use nexus_rs::device::{FEATURE_REPORT_BYTES, Nexus, Transport};
 use nexus_rs::protocol::IMAGE_PACKET_BYTES;
 use nexus_rs::touch::TOUCH_PACKET_BYTES;
@@ -35,7 +34,11 @@ impl SystemText {
 }
 
 impl TextRasterizer for SystemText {
-    fn draw(&mut self, _: &str, _: &TextStyle, _: &mut Framebuffer) -> Result<(), PlatformError> {
+    fn draw(&mut self, _: &str, _: &TextStyle) -> Result<TextLayer, PlatformError> {
         Err(PlatformError::Unsupported("Linux text rendering"))
     }
 }
+
+/// Make Ctrl+C set `flag` instead of killing the process mid-frame.
+/// Not implemented yet: the default handler terminates the process.
+pub fn install_interrupt_flag(_flag: &'static std::sync::atomic::AtomicBool) {}
