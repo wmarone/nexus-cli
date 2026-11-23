@@ -1,14 +1,14 @@
 use nexus_rs::screen::NEXUS_FRAME_BYTES;
 
 use crate::error::PlatformError;
-use crate::framebuffer::Rgb;
+use crate::framebuffer::{Rect, Rgb};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Align {
     Center,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TextStyle {
     pub fg: Rgb,
     /// Background of the display when there is no animation underneath.
@@ -16,11 +16,16 @@ pub struct TextStyle {
     /// Font height in pixels.
     pub px_height: u32,
     pub align: Align,
+    /// Font family; `None` is the system UI font.
+    pub font: Option<String>,
+    /// Where the text is laid out (centered, ellipsis if too long). Only
+    /// pixels inside it are drawn.
+    pub rect: Rect,
 }
 
 impl Default for TextStyle {
     fn default() -> Self {
-        Self { fg: Rgb(255, 255, 255), bg: Rgb(0, 0, 0), px_height: 30, align: Align::Center }
+        Self { fg: Rgb(255, 255, 255), bg: Rgb(0, 0, 0), px_height: 30, align: Align::Center, font: None, rect: Rect::FULL }
     }
 }
 

@@ -38,10 +38,20 @@ impl<T: Copy> Drop for Gdi<T> {
     }
 }
 
+/// A GDI face name (31 UTF-16 units plus NUL) for a font family.
+fn face_from(name: &str) -> [u16; 32] {
+    let mut face = [0u16; 32];
+    for (d, c) in face[..31].iter_mut().zip(name.encode_utf16()) {
+        *d = c;
+    }
+    face
+}
+
 impl TextRasterizer for SystemText {
     fn draw(&mut self, text: &str, style: &TextStyle) -> Result<TextLayer, PlatformError> {
+        let face = style.font.as_deref().map(face_from).unwrap_or(self.face);
         // Prefer DirectWrite (full color emoji); GDI is monochrome-only.
-        match super::dwrite::draw(&self.face, text, style) {
+        match super::dwrite::draw(&face, text, style) {
             Ok(layer) => return Ok(layer),
             Err(e) => eprintln!("nexus-cli: DirectWrite failed, falling back to GDI: {e}"),
         }
@@ -74,7 +84,7 @@ impl TextRasterizer for SystemText {
             let font = CreateFontW(
                 -(style.px_height as i32), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
                 DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-                ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, self.face.as_ptr(),
+                ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, face.as_ptr(),
             );
             if font.is_null() {
                 return Err(PlatformError::Font("CreateFontW failed".into()));
@@ -87,7 +97,13 @@ impl TextRasterizer for SystemText {
             SetTextColor(dc, 0x00FF_FFFF);
 
             let wide: Vec<u16> = text.encode_utf16().collect();
-            let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+            let r = style.rect;
+            let mut rect = windows_sys::Win32::Foundation::RECT {
+                left: r.x as i32,
+                top: r.y as i32,
+                right: (r.x + r.w) as i32,
+                bottom: (r.y + r.h) as i32,
+            };
             DrawTextW(
                 dc, wide.as_ptr(), wide.len() as i32, &mut rect,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,

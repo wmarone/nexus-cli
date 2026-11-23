@@ -1,9 +1,14 @@
+mod app;
 mod cli;
+mod config;
 mod error;
 mod framebuffer;
+mod launch;
 mod media;
 mod platform;
 mod player;
+mod render;
+mod runner;
 mod text;
 
 use std::path::{Path, PathBuf};
@@ -46,7 +51,65 @@ fn dump_path(base: &Path, index: usize, total: usize) -> PathBuf {
     base.with_file_name(format!("{stem}-{index:04}{ext}"))
 }
 
+/// `out.bmp` with `-<screen>` added: `out-main.bmp`.
+fn screen_dump_path(base: &Path, screen: &str) -> PathBuf {
+    let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = base.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let safe: String = screen.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    base.with_file_name(format!("{stem}-{safe}{ext}"))
+}
+
+fn device_error(e: nexus_rs::device::Error<PlatformError>) -> PlatformError {
+    match e {
+        nexus_rs::device::Error::Transport(e) => e,
+        other => PlatformError::Other(format!("{other:?}")),
+    }
+}
+
+impl<T: nexus_rs::device::Transport<Error = PlatformError>> runner::Device for nexus_rs::device::Nexus<T> {
+    type Error = PlatformError;
+    fn read_touch(&mut self, timeout_ms: u32) -> Result<Option<nexus_rs::touch::Touch>, PlatformError> {
+        nexus_rs::device::Nexus::read_touch(self, timeout_ms).map_err(device_error)
+    }
+    fn send_frame(&mut self, frame: &[u8]) -> Result<(), PlatformError> {
+        nexus_rs::device::Nexus::send_frame(self, frame).map_err(device_error)
+    }
+}
+
+/// `--config`: load and render everything up front. With `NEXUS_DUMP_BMP`,
+/// write one BMP per screen and stop; otherwise run the screens on the
+/// device until Ctrl+C.
+fn run_config(path: &Path) -> Result<(), PlatformError> {
+    let cfg = config::Config::load(path).map_err(|e| PlatformError::Config(e.0))?;
+    for w in cfg.warnings() {
+        eprintln!("nexus-cli: warning: {w}");
+    }
+    let mut text = platform::SystemText::new()?;
+
+    if let Some(base) = std::env::var_os("NEXUS_DUMP_BMP").map(PathBuf::from) {
+        let background = render::background(&cfg.general)?;
+        for s in &cfg.screens {
+            let frame = render::render_screen(s, &background, &mut text)?;
+            let out = screen_dump_path(&base, &s.name);
+            std::fs::write(&out, framebuffer::bmp_from_bgra(&frame))
+                .map_err(|e| PlatformError::Other(format!("{}: {e}", out.display())))?;
+        }
+        return Ok(());
+    }
+
+    let mut app = app::App::build(&cfg, &mut text)?;
+    platform::install_interrupt_flag(&STOP);
+    let mut nexus = platform::open()?;
+    runner::run(&mut app, &mut nexus, &STOP, &mut |effect| match effect {
+        app::Effect::Run(cmd) => launch::run(&cmd),
+        app::Effect::Placeholder(msg) => eprintln!("nexus-cli: {msg}"),
+    })
+}
+
 fn run(cli: &Cli) -> Result<(), PlatformError> {
+    if let Some(path) = &cli.config {
+        return run_config(path);
+    }
     let anim = build_animation(cli)?;
 
     // Development aid: write the frame(s) to BMP files instead of using the device.

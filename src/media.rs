@@ -31,12 +31,28 @@ pub struct Frame {
 /// One or more frames. A single frame is a still image.
 pub struct Animation {
     pub frames: Vec<Frame>,
+    /// Size of the frames when decoded natively (see `Sprite`); `None` for
+    /// full 640x48 frames.
+    pub native: Option<(usize, usize)>,
+}
+
+/// An image at its own size, with alpha kept, for placing inside a section.
+/// `bgra` is straight (not premultiplied) alpha, `w`x`h` pixels.
+pub struct Sprite {
+    pub w: usize,
+    pub h: usize,
+    pub frames: Vec<Frame>,
 }
 
 impl Animation {
     /// A still frame, e.g. rendered text.
     pub fn still(bgra: Vec<u8>) -> Self {
-        Self { frames: vec![Frame { bgra, delay: Duration::ZERO }] }
+        Self { frames: vec![Frame { bgra, delay: Duration::ZERO }], native: None }
+    }
+
+    fn sized(mut self, out: Output, w: usize, h: usize) -> Self {
+        self.native = (out == Output::Native).then_some((w, h));
+        self
     }
 
     pub fn is_animated(&self) -> bool {
@@ -57,24 +73,50 @@ fn media(msg: impl Into<String>) -> PlatformError {
 }
 
 pub fn load(path: &Path) -> Result<Animation, PlatformError> {
+    load_as(path, Output::Frame)
+}
+
+/// Like `load`, but each frame is the image at its own size with alpha
+/// intact instead of a flattened 640x48 frame.
+pub fn load_sprite(path: &Path) -> Result<Sprite, PlatformError> {
+    let a = load_as(path, Output::Native)?;
+    let (w, h) = a.native.expect("native decode records its size");
+    Ok(Sprite { w, h, frames: a.frames })
+}
+
+fn load_as(path: &Path, out: Output) -> Result<Animation, PlatformError> {
     let meta = std::fs::metadata(path).map_err(|e| media(format!("{}: {e}", path.display())))?;
     if meta.len() > MAX_FILE_BYTES {
         return Err(media(format!("{}: file is larger than {} MiB", path.display(), MAX_FILE_BYTES >> 20)));
     }
     let data = std::fs::read(path).map_err(|e| media(format!("{}: {e}", path.display())))?;
-    decode(&data).map_err(|e| match e {
+    decode_as(&data, out).map_err(|e| match e {
         PlatformError::Media(m) => media(format!("{}: {m}", path.display())),
         other => other,
     })
 }
 
+#[cfg(test)]
 pub fn decode(data: &[u8]) -> Result<Animation, PlatformError> {
+    decode_as(data, Output::Frame)
+}
+
+/// What a decoder hands back for each frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    /// 640x48 BGRA, centered, flattened onto black.
+    Frame,
+    /// The image's own size, BGRA with straight alpha.
+    Native,
+}
+
+fn decode_as(data: &[u8], out: Output) -> Result<Animation, PlatformError> {
     let anim = if data.starts_with(b"GIF8") {
-        decode_gif(data)?
+        decode_gif(data, out)?
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png(data)?
+        decode_png(data, out)?
     } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        decode_webp(data)?
+        decode_webp(data, out)?
     } else {
         return Err(media("unrecognized format (supported: GIF, PNG/APNG, WebP)"));
     };
@@ -155,6 +197,17 @@ impl Canvas {
         }
     }
 
+    fn render(&self, out: Output) -> Vec<u8> {
+        match out {
+            Output::Frame => self.to_frame(),
+            Output::Native => {
+                let mut v = self.px.clone();
+                v.chunks_exact_mut(4).for_each(|p| p.swap(0, 2)); // RGBA -> BGRA
+                v
+            }
+        }
+    }
+
     /// Center on a NEXUS frame, compositing onto the background color.
     fn to_frame(&self) -> Vec<u8> {
         let Rgb(br, bg, bb) = BACKGROUND;
@@ -202,7 +255,7 @@ fn gif_err(e: gif::DecodingError) -> PlatformError {
     media(format!("GIF decode error: {e}"))
 }
 
-fn decode_gif(data: &[u8]) -> Result<Animation, PlatformError> {
+fn decode_gif(data: &[u8], out: Output) -> Result<Animation, PlatformError> {
     let mut opts = gif::DecodeOptions::new();
     opts.set_color_output(gif::ColorOutput::RGBA);
     let mut dec = opts.read_info(Cursor::new(data)).map_err(gif_err)?;
@@ -221,7 +274,7 @@ fn decode_gif(data: &[u8]) -> Result<Animation, PlatformError> {
 
         // 0 and 1 centiseconds are treated as "unspecified" by browsers.
         let delay = if f.delay < 2 { DEFAULT_DELAY } else { Duration::from_millis(f.delay as u64 * 10) };
-        frames.push(Frame { bgra: canvas.to_frame(), delay });
+        frames.push(Frame { bgra: canvas.render(out), delay });
 
         match f.dispose {
             gif::DisposalMethod::Background => canvas.clear_rect(fx, fy, fw, fh),
@@ -229,7 +282,7 @@ fn decode_gif(data: &[u8]) -> Result<Animation, PlatformError> {
             _ => {}
         }
     }
-    Ok(Animation { frames })
+    Ok(Animation { frames, native: None }.sized(out, w as usize, h as usize))
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +305,7 @@ fn png_to_rgba(buf: &[u8], color: png::ColorType, pixels: usize) -> Result<Vec<u
     Ok(out)
 }
 
-fn decode_png(data: &[u8]) -> Result<Animation, PlatformError> {
+fn decode_png(data: &[u8], out: Output) -> Result<Animation, PlatformError> {
     let mut dec = png::Decoder::new(Cursor::new(data));
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = dec.read_info().map_err(png_err)?;
@@ -268,7 +321,7 @@ fn decode_png(data: &[u8]) -> Result<Animation, PlatformError> {
         reader.next_frame(&mut buf).map_err(png_err)?;
         let rgba = png_to_rgba(&buf, color, (w * h) as usize)?;
         canvas.draw(&rgba, 0, 0, w as usize, h as usize, false);
-        return Ok(Animation::still(canvas.to_frame()));
+        return Ok(Animation::still(canvas.render(out)).sized(out, w as usize, h as usize));
     };
 
     let mut frames = Vec::new();
@@ -278,7 +331,7 @@ fn decode_png(data: &[u8]) -> Result<Animation, PlatformError> {
         if frames.len() as u32 >= num_frames {
             break;
         }
-        let out = match reader.next_frame(&mut buf) {
+        let info = match reader.next_frame(&mut buf) {
             Ok(o) => o,
             Err(png::DecodingError::Parameter(_)) => break, // no more frames
             Err(e) => return Err(png_err(e)),
@@ -287,7 +340,7 @@ fn decode_png(data: &[u8]) -> Result<Animation, PlatformError> {
         check_frame_count(frames.len())?;
 
         let (fw, fh) = (fc.width as usize, fc.height as usize);
-        let rgba = png_to_rgba(&buf[..out.buffer_size()], color, fw * fh)?;
+        let rgba = png_to_rgba(&buf[..info.buffer_size()], color, fw * fh)?;
         let before = (fc.dispose_op == png::DisposeOp::Previous).then(|| canvas.px.clone());
         let (fx, fy) = (fc.x_offset as usize, fc.y_offset as usize);
         canvas.draw(&rgba, fx, fy, fw, fh, fc.blend_op == png::BlendOp::Over);
@@ -295,7 +348,7 @@ fn decode_png(data: &[u8]) -> Result<Animation, PlatformError> {
         let den = if fc.delay_den == 0 { 100 } else { fc.delay_den as u64 };
         let ms = fc.delay_num as u64 * 1000 / den;
         let delay = if ms == 0 { DEFAULT_DELAY } else { Duration::from_millis(ms) };
-        frames.push(Frame { bgra: canvas.to_frame(), delay });
+        frames.push(Frame { bgra: canvas.render(out), delay });
 
         match fc.dispose_op {
             png::DisposeOp::Background => canvas.clear_rect(fx, fy, fw, fh),
@@ -303,7 +356,7 @@ fn decode_png(data: &[u8]) -> Result<Animation, PlatformError> {
             png::DisposeOp::None => {}
         }
     }
-    Ok(Animation { frames })
+    Ok(Animation { frames, native: None }.sized(out, w as usize, h as usize))
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +366,7 @@ fn webp_err(e: image_webp::DecodingError) -> PlatformError {
     media(format!("WebP decode error: {e}"))
 }
 
-fn decode_webp(data: &[u8]) -> Result<Animation, PlatformError> {
+fn decode_webp(data: &[u8], out: Output) -> Result<Animation, PlatformError> {
     let mut dec = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(webp_err)?;
     let (w, h) = dec.dimensions();
     check_size(w, h)?;
@@ -334,7 +387,7 @@ fn decode_webp(data: &[u8]) -> Result<Animation, PlatformError> {
 
     if !dec.is_animated() {
         dec.read_image(&mut buf).map_err(webp_err)?;
-        return Ok(Animation::still(to_canvas(&buf).to_frame()));
+        return Ok(Animation::still(to_canvas(&buf).render(out)).sized(out, w, h));
     }
 
     // `read_frame` returns the fully composited canvas for each frame.
@@ -343,9 +396,9 @@ fn decode_webp(data: &[u8]) -> Result<Animation, PlatformError> {
         check_frame_count(frames.len())?;
         let ms = dec.read_frame(&mut buf).map_err(webp_err)?;
         let delay = if ms == 0 { DEFAULT_DELAY } else { Duration::from_millis(ms as u64) };
-        frames.push(Frame { bgra: to_canvas(&buf).to_frame(), delay });
+        frames.push(Frame { bgra: to_canvas(&buf).render(out), delay });
     }
-    Ok(Animation { frames })
+    Ok(Animation { frames, native: None }.sized(out, w, h))
 }
 
 #[cfg(test)]

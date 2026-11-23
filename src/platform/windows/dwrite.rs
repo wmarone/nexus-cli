@@ -131,7 +131,13 @@ pub fn draw(face: &[u16], text: &str, style: &TextStyle) -> Result<TextLayer, Pl
         let brush = ctx.CreateSolidColorBrush(&color(style.fg), None).map_err(|e| err("CreateSolidColorBrush", e))?;
 
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let layout = D2D_RECT_F { left: 0.0, top: 0.0, right: w as f32, bottom: h as f32 };
+        let r = style.rect;
+        let layout = D2D_RECT_F {
+            left: r.x as f32,
+            top: r.y as f32,
+            right: (r.x + r.w) as f32,
+            bottom: (r.y + r.h) as f32,
+        };
         ctx.BeginDraw();
         ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         ctx.DrawText(

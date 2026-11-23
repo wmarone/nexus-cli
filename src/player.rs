@@ -73,6 +73,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, &ms)| Frame { bgra: vec![i as u8; 4], delay: Duration::from_millis(ms) })
                 .collect(),
+            native: None,
         }
     }
 

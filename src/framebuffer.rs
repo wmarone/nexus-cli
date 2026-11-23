@@ -3,6 +3,30 @@ use nexus_rs::screen::{NEXUS_FRAME_BYTES, NEXUS_HEIGHT, NEXUS_WIDTH};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
+/// A rectangle of the display, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Rect {
+    /// The whole 640x48 display.
+    pub const FULL: Rect = Rect { x: 0, y: 0, w: NEXUS_WIDTH, h: NEXUS_HEIGHT };
+
+    /// Shrink by `n` pixels on every side (never below zero size).
+    pub fn inset(self, n: usize) -> Rect {
+        Rect {
+            x: self.x + n.min(self.w / 2),
+            y: self.y + n.min(self.h / 2),
+            w: self.w.saturating_sub(2 * n),
+            h: self.h.saturating_sub(2 * n),
+        }
+    }
+}
+
 /// 640x48 frame, 4 bytes per pixel in B,G,R,A order.
 pub struct Framebuffer {
     data: Vec<u8>,
