@@ -7,19 +7,14 @@
 
 use nexus_rs::screen::{NEXUS_FRAME_BYTES, NEXUS_HEIGHT, NEXUS_WIDTH};
 
-use crate::config::{Button, ButtonStyle, Data, General, Kind, Screen, Section, TextSpec, Visual};
+use crate::config::{Data, General, Kind, Screen, Section, TextSpec, Visual};
 use crate::error::PlatformError;
 use crate::framebuffer::{Rect, Rgb};
 use crate::media::{self, Sprite};
+use crate::plugins::{Flag, Place};
 use crate::text::{TextRasterizer, TextStyle};
 
-const GREY: Rgb = Rgb(192, 192, 192);
-const LIGHT: Rgb = Rgb(223, 223, 223);
-const DARK: Rgb = Rgb(128, 128, 128);
 const WHITE: Rgb = Rgb(255, 255, 255);
-const BLACK: Rgb = Rgb(0, 0, 0);
-/// Gap between a button face and its section edge.
-const BUTTON_MARGIN: usize = 3;
 
 /// The rectangle of each section, left to right, full height.
 pub fn layout(screen: &Screen) -> Vec<Rect> {
@@ -48,15 +43,20 @@ fn black() -> Vec<u8> {
     [0, 0, 0, 255].repeat(NEXUS_FRAME_BYTES / 4)
 }
 
-/// Render one screen over `background`.
+/// Render one screen over `background`. Sections named in `flags` are marked
+/// as unavailable.
 pub fn render_screen(
     screen: &Screen,
     background: &[u8],
+    flags: &[Flag],
     text: &mut dyn TextRasterizer,
 ) -> Result<Vec<u8>, PlatformError> {
     let mut frame = background.to_vec();
     for (section, rect) in screen.sections.iter().zip(layout(screen)) {
-        render_section(&mut Ctx { frame: &mut frame, text }, section, rect, false)
+        let flagged = flags.iter().any(|f| {
+            matches!(&f.place, Place::Section { screen: sc, section: se } if *sc == screen.name && *se == section.name)
+        });
+        render_section(&mut Ctx { frame: &mut frame, text }, section, rect, flagged)
             .map_err(|e| with_context(e, &screen.name, &section.name))?;
     }
     Ok(frame)
@@ -75,31 +75,12 @@ struct Ctx<'a> {
     text: &'a mut dyn TextRasterizer,
 }
 
-/// One section drawn over `background`, as just its rectangle (BGRA,
-/// `rect.w` x 48, row-major). With `pressed`, a button is drawn held down.
-pub fn render_region(
-    section: &Section,
-    rect: Rect,
-    background: &[u8],
-    text: &mut dyn TextRasterizer,
-    pressed: bool,
-) -> Result<Vec<u8>, PlatformError> {
-    let mut frame = background.to_vec();
-    render_section(&mut Ctx { frame: &mut frame, text }, section, rect, pressed)?;
-    let mut out = Vec::with_capacity(rect.w * NEXUS_HEIGHT * 4);
-    for y in 0..NEXUS_HEIGHT {
-        out.extend_from_slice(&frame[(y * NEXUS_WIDTH + rect.x) * 4..][..rect.w * 4]);
-    }
-    Ok(out)
-}
-
-fn render_section(c: &mut Ctx, section: &Section, rect: Rect, pressed: bool) -> Result<(), PlatformError> {
+fn render_section(c: &mut Ctx, section: &Section, rect: Rect, flagged: bool) -> Result<(), PlatformError> {
     match &section.kind {
         Kind::Image { path } => {
             let sprite = media::load_sprite(path)?;
             c.blit(&sprite, rect);
         }
-        Kind::Button(b) => draw_button(c, b, &section.name, rect, pressed)?,
         Kind::TextLabel { text, style } => c.text(text, rect, style, WHITE)?,
         Kind::Data(d) => draw_data(c, d, &section.name, rect)?,
         Kind::Graph { .. } => {
@@ -108,13 +89,42 @@ fn render_section(c: &mut Ctx, section: &Section, rect: Rect, pressed: bool) -> 
             let small = TextSpec { size: Some(14), ..TextSpec::default() };
             c.text("graph (placeholder)", rect.inset(3), &small, Rgb(160, 160, 160))?;
         }
+        Kind::Plugin(p) if flagged => c.unavailable(rect, &format!("{}: unavailable", p.plugin))?,
+        Kind::Plugin(p) => {
+            // Shown until the instance draws its first picture.
+            c.outline(rect.inset(1), Rgb(96, 96, 96));
+            c.note(&p.plugin, rect, Rgb(160, 160, 160))?;
+        }
     }
     Ok(())
+}
+
+/// The opaque `width` x 48 picture of a section whose plugin has failed. If
+/// the note cannot be drawn, the red box still is.
+pub fn failure(width: usize, note: &str, text: &mut dyn TextRasterizer) -> Vec<u8> {
+    let mut frame = black();
+    let rect = Rect { x: 0, y: 0, w: width.min(NEXUS_WIDTH), h: NEXUS_HEIGHT };
+    let _ = Ctx { frame: &mut frame, text }.unavailable(rect, note);
+    let (rows, _) = frame.as_chunks::<{ NEXUS_WIDTH * 4 }>();
+    rows.iter().flat_map(|row| &row[..rect.w * 4]).copied().collect()
 }
 
 // ------------------------------------------------------------------ drawing
 
 impl Ctx<'_> {
+    /// One line of small text inside a section's outline.
+    fn note(&mut self, note: &str, section: Rect, color: Rgb) -> Result<(), PlatformError> {
+        let small = TextSpec { size: Some(14), ..TextSpec::default() };
+        self.text(note, section.inset(3), &small, color)
+    }
+
+    /// A red box saying why a section does not work.
+    fn unavailable(&mut self, section: Rect, note: &str) -> Result<(), PlatformError> {
+        self.fill(section.inset(1), Rgb(64, 0, 0));
+        self.outline(section.inset(1), Rgb(224, 48, 48));
+        self.note(note, section, Rgb(255, 160, 160))
+    }
+
     fn set(&mut self, x: usize, y: usize, Rgb(r, g, b): Rgb) {
         if x < NEXUS_WIDTH && y < NEXUS_HEIGHT {
             let i = (y * NEXUS_WIDTH + x) * 4;
@@ -130,56 +140,18 @@ impl Ctx<'_> {
         }
     }
 
+    /// A 1 px frame just inside `r`.
     fn outline(&mut self, r: Rect, c: Rgb) {
-        self.bevel(r, c, c);
-    }
-
-    /// 1 px frame: top and left edges in `tl`, bottom and right in `br`.
-    fn bevel(&mut self, r: Rect, tl: Rgb, br: Rgb) {
         if r.w == 0 || r.h == 0 {
             return;
         }
         for x in r.x..r.x + r.w {
-            self.set(x, r.y, tl);
-            self.set(x, r.y + r.h - 1, br);
+            self.set(x, r.y, c);
+            self.set(x, r.y + r.h - 1, c);
         }
         for y in r.y..r.y + r.h {
-            self.set(r.x, y, tl);
-            self.set(r.x + r.w - 1, y, br);
-        }
-    }
-
-    /// A rounded box. `fill` gives the color for a row (`None` leaves what
-    /// is underneath); `border` is a 1 px outline.
-    fn rounded(&mut self, r: Rect, radius: i64, border: Option<Rgb>, fill: &dyn Fn(usize) -> Option<Rgb>) {
-        for y in r.y..r.y + r.h {
-            for x in r.x..r.x + r.w {
-                let (xi, yi) = (x as i64, y as i64);
-                if !inside(xi, yi, r, radius) {
-                    continue;
-                }
-                let edge = !inside(xi, yi, r.inset(1), (radius - 1).max(0));
-                match (edge, border) {
-                    (true, Some(b)) => self.set(x, y, b),
-                    _ => {
-                        if let Some(c) = fill(y - r.y) {
-                            self.set(x, y, c);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Darken the pixels of `r` by `amount` (0..=1).
-    fn darken(&mut self, r: Rect, amount: f32) {
-        for y in r.y..(r.y + r.h).min(NEXUS_HEIGHT) {
-            for x in r.x..(r.x + r.w).min(NEXUS_WIDTH) {
-                let i = (y * NEXUS_WIDTH + x) * 4;
-                for k in 0..3 {
-                    self.frame[i + k] = (self.frame[i + k] as f32 * (1.0 - amount)).round() as u8;
-                }
-            }
+            self.set(r.x, y, c);
+            self.set(r.x + r.w - 1, y, c);
         }
     }
 
@@ -223,118 +195,6 @@ impl Ctx<'_> {
         self.text.draw(text, &style)?.composite_onto(self.frame);
         Ok(())
     }
-}
-
-/// Is (x, y) inside `r` with corners rounded by `radius`?
-fn inside(x: i64, y: i64, r: Rect, radius: i64) -> bool {
-    let (x0, y0) = (r.x as i64, r.y as i64);
-    let (x1, y1) = ((r.x + r.w) as i64 - 1, (r.y + r.h) as i64 - 1);
-    if x < x0 || x > x1 || y < y0 || y > y1 {
-        return false;
-    }
-    let near = |v: i64, lo: i64, hi: i64| {
-        if v < lo + radius {
-            lo + radius
-        } else if v > hi - radius {
-            hi - radius
-        } else {
-            v
-        }
-    };
-    let (cx, cy) = (near(x, x0, x1), near(y, y0, y1));
-    (x - cx).pow(2) + (y - cy).pow(2) <= radius * radius
-}
-
-fn lerp(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let m = |p: u8, q: u8| (p as f32 + (q as f32 - p as f32) * t).round() as u8;
-    Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
-}
-
-// ------------------------------------------------------------------ buttons
-
-fn draw_button(
-    c: &mut Ctx,
-    b: &Button,
-    section_name: &str,
-    section: Rect,
-    pressed: bool,
-) -> Result<(), PlatformError> {
-    let face = section.inset(BUTTON_MARGIN);
-    let h = face.h.max(1);
-    // Held down: light/dark bevel edges swap, and the caption moves 1 px.
-    let bevel = |c: &mut Ctx, r: Rect, tl: Rgb, br: Rgb| if pressed { c.bevel(r, br, tl) } else { c.bevel(r, tl, br) };
-    let shade = |col: Rgb| if pressed { lerp(col, BLACK, 0.12) } else { col };
-    let rows = move |top: Rgb, bottom: Rgb| move |y: usize| Some(shade(lerp(top, bottom, y as f32 / (h - 1).max(1) as f32)));
-    // Faces are light, so captions default to black, except on an image face.
-    let mut caption_color = BLACK;
-    let mut nudge = pressed;
-
-    match &b.style {
-        ButtonStyle::Win30 => {
-            c.rounded(face, 1, Some(BLACK), &|_| Some(GREY));
-            bevel(c, face.inset(1), WHITE, DARK);
-        }
-        ButtonStyle::Win31 => {
-            c.fill(face, GREY);
-            c.outline(face, BLACK);
-            bevel(c, face.inset(1), WHITE, DARK);
-            bevel(c, face.inset(2), GREY, DARK);
-        }
-        ButtonStyle::Win95 => {
-            c.fill(face, GREY);
-            bevel(c, face, WHITE, BLACK);
-            bevel(c, face.inset(1), LIGHT, DARK);
-        }
-        ButtonStyle::Win7 => {
-            let half = h / 2;
-            let (t0, t1, b0, b1) = if pressed {
-                (Rgb(196, 229, 246), Rgb(152, 209, 239), Rgb(110, 176, 219), Rgb(86, 157, 202))
-            } else {
-                (Rgb(242, 242, 242), Rgb(235, 235, 235), Rgb(221, 221, 221), Rgb(207, 207, 207))
-            };
-            let fill = move |y: usize| {
-                Some(if y < half {
-                    lerp(t0, t1, y as f32 / half.max(1) as f32)
-                } else {
-                    lerp(b0, b1, (y - half) as f32 / (h - half).max(1) as f32)
-                })
-            };
-            let border = if pressed { Rgb(44, 98, 139) } else { Rgb(112, 112, 112) };
-            c.rounded(face, 3, Some(border), &fill);
-            if !pressed {
-                c.rounded(face.inset(1), 2, Some(WHITE), &|_| None);
-            }
-        }
-        ButtonStyle::Macos7 => {
-            // System 7 inverts the whole button while it is held.
-            let fill = if pressed { BLACK } else { WHITE };
-            c.rounded(face, 3, Some(BLACK), &|_| Some(fill));
-            if pressed {
-                caption_color = WHITE;
-                nudge = false;
-            }
-        }
-        ButtonStyle::Macos8 => {
-            c.rounded(face, 3, Some(BLACK), &rows(Rgb(238, 238, 238), Rgb(200, 200, 200)));
-            bevel(c, face.inset(1), WHITE, Rgb(136, 136, 136));
-        }
-        ButtonStyle::Image(path) => {
-            let sprite = media::load_sprite(path)?;
-            c.blit(&sprite, face);
-            if pressed {
-                c.darken(face, 0.3);
-            }
-            caption_color = WHITE;
-        }
-    }
-
-    let mut caption_rect = face.inset(2);
-    if nudge {
-        caption_rect.x += 1;
-        caption_rect.y += 1;
-    }
-    let caption = b.text.as_deref().unwrap_or(section_name);
-    c.text(caption, caption_rect, &b.text_style, caption_color)
 }
 
 // --------------------------------------------------------------------- data
@@ -392,6 +252,8 @@ mod tests {
     use crate::text::TextLayer;
     use std::path::Path;
 
+    const BLACK: Rgb = Rgb(0, 0, 0);
+
     /// Draws nothing, remembers what it was asked to draw.
     #[derive(Default)]
     struct Recorder(Vec<(String, TextStyle)>);
@@ -413,7 +275,7 @@ mod tests {
     }
 
     fn render(c: &Config, rec: &mut Recorder) -> Vec<u8> {
-        render_screen(&c.screens[0], &black(), rec).unwrap()
+        render_screen(&c.screens[0], &black(), &[], rec).unwrap()
     }
 
     #[test]
@@ -426,53 +288,45 @@ mod tests {
 
     #[test]
     fn unused_width_stays_background() {
-        let c = cfg("      - {name: a, width: 100, type: button, action: custom, style: win95}\n");
-        let mut rec = Recorder::default();
+        let c = cfg("      - {name: a, width: 100, type: graph}\n");
         let bg: Vec<u8> = [10, 20, 30, 255].repeat(NEXUS_FRAME_BYTES / 4);
-        let f = render_screen(&c.screens[0], &bg, &mut rec).unwrap();
+        let f = render_screen(&c.screens[0], &bg, &[], &mut Recorder::default()).unwrap();
         assert_eq!(px(&f, 500, 24), Rgb(30, 20, 10));
-        assert_eq!(px(&f, 50, 24), GREY); // inside the face
-        assert_eq!(px(&f, 1, 1), Rgb(30, 20, 10)); // button margin shows the background
+        assert_eq!(px(&f, 1, 24), Rgb(96, 96, 96)); // the outline
+        assert_eq!(px(&f, 0, 24), Rgb(30, 20, 10)); // outside it the background shows
     }
 
     #[test]
-    fn win95_bevel_colors() {
-        let c = cfg("      - {name: a, width: 100, type: button, action: custom, style: win95}\n");
-        let f = render(&c, &mut Recorder::default());
-        assert_eq!(px(&f, 3, 20), WHITE); // left edge
-        assert_eq!(px(&f, 4, 20), LIGHT);
-        assert_eq!(px(&f, 96, 20), BLACK); // right edge (face is x 3..=96)
-        assert_eq!(px(&f, 95, 20), DARK);
+    fn plugin_sections_show_a_placeholder_and_flags_stand_out() {
+        let c = cfg("      - {name: a, width: 100, plugin: one}\n      - {name: b, width: 100, plugin: two}\n");
+        let flags = [Flag {
+            place: Place::Section { screen: "a".into(), section: "b".into() },
+            plugin: "two".into(),
+            reason: "not loaded".into(),
+        }];
+        let mut rec = Recorder::default();
+        let f = render_screen(&c.screens[0], &black(), &flags, &mut rec).unwrap();
+        let drawn: Vec<_> = rec.0.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(drawn, ["one", "two: unavailable"]);
+        assert_eq!(px(&f, 50, 24), BLACK);
+        assert_eq!(px(&f, 150, 24), Rgb(64, 0, 0));
+        assert_eq!(px(&f, 101, 24), Rgb(224, 48, 48));
     }
 
     #[test]
-    fn every_style_draws_a_face() {
-        for style in ["win30", "win31", "win95", "win7", "macos7", "macos8"] {
-            let c = cfg(&format!("      - {{name: a, width: 100, type: button, action: custom, style: {style}}}\n"));
-            let f = render(&c, &mut Recorder::default());
-            assert_ne!(px(&f, 50, 24), BLACK, "{style}");
-            assert_ne!(px(&f, 10, 10), BLACK, "{style}");
-        }
-    }
-
-    #[test]
-    fn caption_defaults_and_overrides() {
+    fn label_text_defaults_and_overrides() {
         let c = cfg(
-            "      - {name: plain, width: 100, type: button, action: custom}\n\
-             \x20     - {name: styled, width: 100, type: button, action: custom, text: Hi, font: Consolas, size: 20, color: '#ff0000'}\n\
-             \x20     - {name: lbl, width: 100, type: textlabel, text: yo}\n",
+            "      - {name: plain, width: 100, type: textlabel, text: yo}\n\
+             \x20     - {name: styled, width: 100, type: textlabel, text: Hi, font: Consolas, size: 20, color: '#ff0000'}\n",
         );
         let mut rec = Recorder::default();
         render(&c, &mut rec);
         let (t0, s0) = &rec.0[0];
-        assert_eq!((t0.as_str(), s0.px_height, s0.fg), ("plain", 30, BLACK)); // caption falls back to the name
-        assert_eq!(s0.rect, Rect { x: 5, y: 5, w: 90, h: 38 });
+        assert_eq!((t0.as_str(), s0.px_height, s0.fg), ("yo", 30, WHITE));
+        assert_eq!(s0.rect, Rect { x: 0, y: 0, w: 100, h: 48 });
         assert!(s0.font.is_none());
         let (t1, s1) = &rec.0[1];
         assert_eq!((t1.as_str(), s1.px_height, s1.fg, s1.font.as_deref()), ("Hi", 20, Rgb(255, 0, 0), Some("Consolas")));
-        let (t2, s2) = &rec.0[2];
-        assert_eq!((t2.as_str(), s2.px_height, s2.fg), ("yo", 30, WHITE));
-        assert_eq!(s2.rect, Rect { x: 200, y: 0, w: 100, h: 48 });
     }
 
     #[test]
@@ -503,16 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn rounded_corners_are_cut() {
-        let r = Rect { x: 0, y: 0, w: 20, h: 20 };
-        assert!(!inside(0, 0, r, 3));
-        assert!(inside(3, 0, r, 3));
-        assert!(inside(10, 10, r, 3));
-        assert!(!inside(20, 5, r, 3));
-        assert!(inside(0, 0, r, 0));
-    }
-
-    #[test]
     fn image_section_keeps_alpha_and_crops() {
         let dir = std::env::temp_dir().join(format!("nexus-render-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -529,7 +373,7 @@ mod tests {
 
         let c = cfg(&format!("      - {{name: p, width: 10, type: image, path: '{}'}}\n", path.display()));
         let bg: Vec<u8> = [255, 0, 0, 255].repeat(NEXUS_FRAME_BYTES / 4); // blue
-        let f = render_screen(&c.screens[0], &bg, &mut Recorder::default()).unwrap();
+        let f = render_screen(&c.screens[0], &bg, &[], &mut Recorder::default()).unwrap();
         // Centered in a 10x48 section: image x 3..7, y 23..25.
         assert_eq!(px(&f, 3, 23), Rgb(255, 0, 0));
         assert_eq!(px(&f, 5, 23), px(&bg, 5, 23)); // transparent: background shows through

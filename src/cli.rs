@@ -17,7 +17,7 @@ pub struct Cli {
     #[arg(short, long, value_name = "FILE")]
     pub play: Option<PathBuf>,
 
-    /// Load screens, sections and buttons from a YAML file. Cannot be
+    /// Load screens, sections and plugins from a YAML file. Cannot be
     /// combined with --text or --play.
     #[arg(short, long, value_name = "FILE", conflicts_with_all = ["text", "play"])]
     pub config: Option<PathBuf>,

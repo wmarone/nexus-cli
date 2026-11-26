@@ -5,17 +5,22 @@
 //! typed `Config`, checking which fields each section type accepts and
 //! reporting problems as `screen 'x', section 'y': ...`.
 //!
-//! Features whose design is still open (`action: custom`, `action: play`, the
-//! `graph` type, data `source`s) are accepted and carried as placeholders;
-//! `Config::warnings` lists them.
+//! A section has either a `type`, drawn by this application, or a `plugin`.
+//! Data sources for plugins are declared in the top-level `sources` block.
+//!
+//! Features whose design is still open (the `graph` type, the `data` type's
+//! `source`) are accepted and carried as placeholders; `Config::warnings`
+//! lists them.
 
 use std::fmt;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nexus_rs::screen::NEXUS_WIDTH;
 use serde::Deserialize;
 use serde::de::{self, MapAccess, Visitor};
+use serde_yaml_ng::Value;
 
 use crate::framebuffer::Rgb;
 
@@ -24,13 +29,15 @@ pub const MAX_WIDTH: u32 = NEXUS_WIDTH as u32;
 /// Smallest and largest `size` accepted for text (display is 48 px tall).
 pub const MIN_TEXT_PX: u32 = 6;
 pub const MAX_TEXT_PX: u32 = 48;
-const DEFAULT_SAMPLE_RATE: Duration = Duration::from_secs(5);
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------- typed model
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub general: General,
+    /// Data sources for plugins, in file order.
+    pub sources: Vec<Source>,
     /// In file order; that is the swipe order (wrapping around).
     pub screens: Vec<Screen>,
 }
@@ -55,6 +62,13 @@ pub struct Section {
     pub kind: Kind,
 }
 
+/// Where a section is in the config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionId {
+    pub screen: usize,
+    pub section: usize,
+}
+
 /// Text overrides. `None` means "use the built-in default" (white, 30 px,
 /// system UI font); that merge happens where the text is rendered.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -67,43 +81,41 @@ pub struct TextSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
     Image { path: PathBuf },
-    Button(Button),
     TextLabel { text: String, style: TextSpec },
     Data(Data),
     /// Placeholder: the type exists but is not designed yet.
     Graph { source: Option<String>, sample_rate: Duration, style: TextSpec },
+    Plugin(PluginSection),
 }
 
+/// A section drawn (and, if interactive, touched) by a plugin.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Button {
-    pub style: ButtonStyle,
-    /// Caption; falls back to the section name.
-    pub text: Option<String>,
-    pub text_style: TextSpec,
-    pub action: Action,
+pub struct PluginSection {
+    pub plugin: String,
+    /// The `config` block as YAML, for the plugin; empty if there is none.
+    pub config: String,
+    /// What `source` names, for visuals. Empty if there is no `source`.
+    pub sources: Vec<SourceRef>,
 }
 
+/// `cpu` (every series of a source) or `cpu.total` (one of them).
 #[derive(Debug, Clone, PartialEq)]
-pub enum ButtonStyle {
-    Win30,
-    Win31,
-    Win95,
-    Win7,
-    Macos7,
-    Macos8,
-    /// The image is the whole button face.
-    Image(PathBuf),
+pub struct SourceRef {
+    pub source: String,
+    #[allow(dead_code)] // Resolved once sources run.
+    pub series: Option<String>,
 }
 
+/// An entry of the `sources` block.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    /// Launch `target` (program plus arguments) and forget about it.
-    Run { target: String },
-    /// Placeholder: not defined yet. Intended for audio; `path` is the file
-    /// to play, if any.
-    Play { path: Option<PathBuf> },
-    /// Placeholder: not defined yet.
-    Custom { verb: Option<String> },
+pub struct Source {
+    pub name: String,
+    pub plugin: String,
+    #[allow(dead_code)] // Used once sources run.
+    pub update_interval: Duration,
+    /// As [`PluginSection::config`].
+    #[allow(dead_code)] // Passed to the plugin once sources run.
+    pub config: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +160,17 @@ fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
 struct RawConfig {
     #[serde(default)]
     general: RawGeneral,
-    screens: OrderedScreens,
+    #[serde(default)]
+    sources: Ordered<RawSource>,
+    screens: Ordered<RawScreen>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawSource {
+    plugin: String,
+    update_interval: Option<f64>,
+    config: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -164,28 +186,45 @@ struct RawScreen {
 }
 
 /// A YAML map read in file order, rejecting repeated names.
-struct OrderedScreens(Vec<(String, RawScreen)>);
+struct Ordered<T>(Vec<(String, T)>);
 
-impl<'de> Deserialize<'de> for OrderedScreens {
+impl<T> Default for Ordered<T> {
+    fn default() -> Self {
+        Ordered(Vec::new())
+    }
+}
+
+/// What the entries of an [`Ordered`] map are called in messages.
+trait Entry {
+    const WHAT: &'static str;
+}
+impl Entry for RawScreen {
+    const WHAT: &'static str = "screen";
+}
+impl Entry for RawSource {
+    const WHAT: &'static str = "source";
+}
+
+impl<'de, T: Deserialize<'de> + Entry> Deserialize<'de> for Ordered<T> {
     fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OrderedScreens;
+        struct V<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de> + Entry> Visitor<'de> for V<T> {
+            type Value = Ordered<T>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map of screen name to screen")
+                write!(f, "a map of {0} name to {0}", T::WHAT)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
-                let mut out: Vec<(String, RawScreen)> = Vec::new();
-                while let Some((k, v)) = m.next_entry::<String, RawScreen>()? {
+                let mut out: Vec<(String, T)> = Vec::new();
+                while let Some((k, v)) = m.next_entry::<String, T>()? {
                     if out.iter().any(|(n, _)| *n == k) {
-                        return Err(de::Error::custom(format!("duplicate screen '{k}'")));
+                        return Err(de::Error::custom(format!("duplicate {} '{k}'", T::WHAT)));
                     }
                     out.push((k, v));
                 }
-                Ok(OrderedScreens(out))
+                Ok(Ordered(out))
             }
         }
-        d.deserialize_map(V)
+        d.deserialize_map(V(PhantomData))
     }
 }
 
@@ -193,52 +232,31 @@ impl<'de> Deserialize<'de> for OrderedScreens {
 #[serde(rename_all = "lowercase")]
 enum RawType {
     Image,
-    Button,
     Textlabel,
     Graph,
     Data,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
-enum RawStyle {
-    Win30,
-    Win31,
-    Win95,
-    Win7,
-    Macos7,
-    Macos8,
-    Image,
-}
-
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
-enum RawAction {
-    Run,
-    Play,
-    Custom,
-}
-
-/// Every key any section may carry; which ones are legal depends on `type`.
+/// Every key any section may carry; which ones are legal depends on `type`
+/// or `plugin`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawSection {
     name: String,
     width: u32,
     #[serde(rename = "type")]
-    kind: RawType,
+    kind: Option<RawType>,
+    plugin: Option<String>,
+    config: Option<Value>,
     path: Option<PathBuf>,
     text: Option<String>,
     font: Option<String>,
     size: Option<u32>,
     color: Option<String>,
-    style: Option<RawStyle>,
-    action: Option<RawAction>,
-    target: Option<String>,
-    verb: Option<String>,
     visual: Option<Visual>,
     sample_rate: Option<f64>,
-    source: Option<String>,
+    /// A name, or for a plugin a list of names.
+    source: Option<Value>,
 }
 
 // ------------------------------------------------------------------- loading
@@ -269,13 +287,8 @@ impl Config {
         }
         for s in &self.screens {
             for sec in &s.sections {
-                let p = match &sec.kind {
-                    Kind::Image { path } => path,
-                    Kind::Button(Button { style: ButtonStyle::Image(path), .. }) => path,
-                    Kind::Button(Button { action: Action::Play { path: Some(path) }, .. }) => path,
-                    _ => continue,
-                };
-                v.push((format!("screen '{}', section '{}'", s.name, sec.name), p.as_path()));
+                let Kind::Image { path } = &sec.kind else { continue };
+                v.push((format!("screen '{}', section '{}'", s.name, sec.name), path.as_path()));
             }
         }
         v
@@ -293,20 +306,14 @@ impl Config {
     /// Notes about parts of the config that are accepted but not implemented.
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
+        if !self.sources.is_empty() {
+            w.push("data sources are not run yet".to_string());
+        }
         for s in &self.screens {
             for sec in &s.sections {
                 let at = format!("screen '{}', section '{}'", s.name, sec.name);
                 match &sec.kind {
                     Kind::Graph { .. } => w.push(format!("{at}: type 'graph' is a placeholder")),
-                    Kind::Button(b) => match &b.action {
-                        Action::Play { .. } => {
-                            w.push(format!("{at}: action 'play' is a placeholder"))
-                        }
-                        Action::Custom { .. } => {
-                            w.push(format!("{at}: action 'custom' is a placeholder"))
-                        }
-                        Action::Run { .. } => {}
-                    },
                     Kind::Data(d) if d.source.is_some() => {
                         w.push(format!("{at}: data 'source' is a placeholder"))
                     }
@@ -325,6 +332,11 @@ fn validate(raw: RawConfig, base: &Path) -> Result<Config, ConfigError> {
 
     if raw.screens.0.is_empty() {
         return err("'screens' must define at least one screen");
+    }
+    let mut sources = Vec::new();
+    for (name, rs) in raw.sources.0 {
+        let source = build_source(&name, rs).map_err(|e| ConfigError(format!("source '{name}': {}", e.0)))?;
+        sources.push(source);
     }
     let mut screens = Vec::new();
     for (name, rs) in raw.screens.0 {
@@ -349,7 +361,7 @@ fn validate(raw: RawConfig, base: &Path) -> Result<Config, ConfigError> {
             }
             total += r.width;
             let (width, section_name) = (r.width, r.name.clone());
-            let kind = build_kind(r, &resolve).map_err(|e| ConfigError(format!("{at}: {}", e.0)))?;
+            let kind = build_kind(r, &sources, &resolve).map_err(|e| ConfigError(format!("{at}: {}", e.0)))?;
             sections.push(Section { name: section_name, width, kind });
         }
         if total > MAX_WIDTH {
@@ -361,6 +373,7 @@ fn validate(raw: RawConfig, base: &Path) -> Result<Config, ConfigError> {
     }
     Ok(Config {
         general: General { background: raw.general.background.map(resolve) },
+        sources,
         screens,
     })
 }
@@ -396,49 +409,130 @@ fn text_spec(r: &RawSection) -> Result<TextSpec, ConfigError> {
     })
 }
 
-fn sample_rate(r: &RawSection) -> Result<Duration, ConfigError> {
-    match r.sample_rate {
-        None => Ok(DEFAULT_SAMPLE_RATE),
+/// A time between samples, given in seconds under `key`.
+fn interval(key: &str, seconds: Option<f64>) -> Result<Duration, ConfigError> {
+    match seconds {
+        None => Ok(DEFAULT_INTERVAL),
         Some(s) if s.is_finite() && (0.1..=3_600.0).contains(&s) => Ok(Duration::from_secs_f64(s)),
-        Some(s) => err(format!("sample-rate {s} is outside 0.1..=3600 seconds")),
+        Some(s) => err(format!("{key} {s} is outside 0.1..=3600 seconds")),
     }
 }
 
-fn build_kind(r: RawSection, resolve: &impl Fn(PathBuf) -> PathBuf) -> Result<Kind, ConfigError> {
-    // Which keys each type takes, besides the text trio (font, size, color),
-    // which every type but `image` takes.
-    let (type_name, extra): (&str, &[&str]) = match r.kind {
-        RawType::Image => ("image", &["path"]),
-        RawType::Button => {
-            ("button", &["path", "text", "style", "action", "target", "verb"])
-        }
-        RawType::Textlabel => ("textlabel", &["text"]),
-        RawType::Graph => ("graph", &["source", "sample-rate"]),
-        RawType::Data => ("data", &["visual", "source", "sample-rate"]),
+/// A `config` block as YAML text, to hand to a plugin.
+fn config_block(block: Option<Value>) -> Result<String, ConfigError> {
+    match block {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(v) => serde_yaml_ng::to_string(&v).map_err(|e| ConfigError(format!("config: {e}"))),
+    }
+}
+
+fn plugin_name(name: String) -> Result<String, ConfigError> {
+    if name.is_empty() {
+        return err("'plugin' must not be empty");
+    }
+    Ok(name)
+}
+
+fn build_source(name: &str, r: RawSource) -> Result<Source, ConfigError> {
+    if name.trim().is_empty() {
+        return err("a source name must not be empty");
+    }
+    if name.contains('.') {
+        return err("a source name cannot contain a dot");
+    }
+    Ok(Source {
+        name: name.to_string(),
+        plugin: plugin_name(r.plugin)?,
+        update_interval: interval("update-interval", r.update_interval)?,
+        config: config_block(r.config)?,
+    })
+}
+
+/// A plugin section's `source`: one name or a list, each naming a declared
+/// source, optionally followed by `.series`.
+fn source_refs(value: Option<Value>, sources: &[Source]) -> Result<Vec<SourceRef>, ConfigError> {
+    let bad = || ConfigError("'source' must be a name or a list of names".to_string());
+    let names = match value {
+        None => return Ok(Vec::new()),
+        Some(Value::Sequence(list)) if !list.is_empty() => list,
+        Some(one) => vec![one],
     };
-    let text_ok = r.kind != RawType::Image;
-    let present = [
+    names
+        .iter()
+        .map(|v| {
+            let name = v.as_str().ok_or_else(bad)?;
+            let (source, series) = match name.split_once('.') {
+                Some((source, series)) => (source, Some(series)),
+                None => (name, None),
+            };
+            if source.is_empty() || series == Some("") {
+                return Err(bad());
+            }
+            if !sources.iter().any(|s| s.name == source) {
+                return err(format!("source '{source}' is not declared in 'sources'"));
+            }
+            Ok(SourceRef { source: source.to_string(), series: series.map(str::to_string) })
+        })
+        .collect()
+}
+
+fn build_kind(
+    r: RawSection,
+    sources: &[Source],
+    resolve: &impl Fn(PathBuf) -> PathBuf,
+) -> Result<Kind, ConfigError> {
+    let text_keys = [
         ("path", r.path.is_some()),
         ("text", r.text.is_some()),
         ("font", r.font.is_some()),
         ("size", r.size.is_some()),
         ("color", r.color.is_some()),
-        ("style", r.style.is_some()),
-        ("action", r.action.is_some()),
-        ("target", r.target.is_some()),
-        ("verb", r.verb.is_some()),
         ("visual", r.visual.is_some()),
         ("sample-rate", r.sample_rate.is_some()),
-        ("source", r.source.is_some()),
     ];
-    for (field, set) in present {
+    let raw_type = match (r.kind, r.plugin.clone()) {
+        (Some(kind), None) => kind,
+        (None, Some(plugin)) => {
+            if let Some((key, _)) = text_keys.iter().find(|(_, set)| *set) {
+                return err(format!("'{key}' does not apply to a plugin section; plugin settings go in 'config'"));
+            }
+            return Ok(Kind::Plugin(PluginSection {
+                plugin: plugin_name(plugin)?,
+                config: config_block(r.config)?,
+                sources: source_refs(r.source, sources)?,
+            }));
+        }
+        (Some(_), Some(_)) => return err("'type' and 'plugin' cannot both be set"),
+        (None, None) => return err("either 'type' or 'plugin' is required"),
+    };
+    if r.config.is_some() {
+        return err("'config' only applies to a plugin section");
+    }
+    let source = match &r.source {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => return err("'source' must be a name"),
+        },
+    };
+
+    // Which keys each type takes, besides the text trio (font, size, color),
+    // which every type but `image` takes.
+    let (type_name, extra): (&str, &[&str]) = match raw_type {
+        RawType::Image => ("image", &["path"]),
+        RawType::Textlabel => ("textlabel", &["text"]),
+        RawType::Graph => ("graph", &["source", "sample-rate"]),
+        RawType::Data => ("data", &["visual", "source", "sample-rate"]),
+    };
+    let text_ok = raw_type != RawType::Image;
+    for (field, set) in text_keys.into_iter().chain([("source", source.is_some())]) {
         let is_text = matches!(field, "font" | "size" | "color");
         if set && !extra.contains(&field) && !(is_text && text_ok) {
             return err(format!("'{field}' does not apply to type '{type_name}'"));
         }
     }
 
-    match r.kind {
+    match raw_type {
         RawType::Image => match r.path {
             Some(p) => Ok(Kind::Image { path: resolve(p) }),
             None => err("'path' is required for type 'image'"),
@@ -450,8 +544,8 @@ fn build_kind(r: RawSection, resolve: &impl Fn(PathBuf) -> PathBuf) -> Result<Ki
             Ok(Kind::TextLabel { text, style: text_spec(&r)? })
         }
         RawType::Graph => Ok(Kind::Graph {
-            source: r.source.clone(),
-            sample_rate: sample_rate(&r)?,
+            source,
+            sample_rate: interval("sample-rate", r.sample_rate)?,
             style: text_spec(&r)?,
         }),
         RawType::Data => {
@@ -460,53 +554,9 @@ fn build_kind(r: RawSection, resolve: &impl Fn(PathBuf) -> PathBuf) -> Result<Ki
             };
             Ok(Kind::Data(Data {
                 visual,
-                sample_rate: sample_rate(&r)?,
-                source: r.source.clone(),
+                sample_rate: interval("sample-rate", r.sample_rate)?,
+                source,
                 text_style: text_spec(&r)?,
-            }))
-        }
-        RawType::Button => {
-            let Some(raw_action) = r.action else {
-                return err("'action' is required for type 'button'");
-            };
-            let style = match r.style.unwrap_or(RawStyle::Win95) {
-                RawStyle::Win30 => ButtonStyle::Win30,
-                RawStyle::Win31 => ButtonStyle::Win31,
-                RawStyle::Win95 => ButtonStyle::Win95,
-                RawStyle::Win7 => ButtonStyle::Win7,
-                RawStyle::Macos7 => ButtonStyle::Macos7,
-                RawStyle::Macos8 => ButtonStyle::Macos8,
-                RawStyle::Image => match &r.path {
-                    Some(p) => ButtonStyle::Image(resolve(p.clone())),
-                    None => return err("style 'image' requires 'path'"),
-                },
-            };
-            if r.path.is_some() && r.style != Some(RawStyle::Image) && raw_action != RawAction::Play {
-                return err("'path' only applies to a button with style 'image' or action 'play'");
-            }
-            if r.style == Some(RawStyle::Image) && raw_action == RawAction::Play {
-                // Both would read `path`; how to name two files is undecided.
-                return err("style 'image' cannot be combined with action 'play' yet (both use 'path')");
-            }
-            if r.target.is_some() && raw_action != RawAction::Run {
-                return err("'target' only applies to action 'run'");
-            }
-            if r.verb.is_some() && raw_action != RawAction::Custom {
-                return err("'verb' only applies to action 'custom'");
-            }
-            let action = match raw_action {
-                RawAction::Run => match r.target.clone() {
-                    Some(t) if !t.trim().is_empty() => Action::Run { target: t },
-                    _ => return err("action 'run' requires a non-empty 'target'"),
-                },
-                RawAction::Play => Action::Play { path: r.path.clone().map(resolve) },
-                RawAction::Custom => Action::Custom { verb: r.verb.clone() },
-            };
-            Ok(Kind::Button(Button {
-                style,
-                text: r.text.clone(),
-                text_style: text_spec(&r)?,
-                action,
             }))
         }
     }
@@ -536,10 +586,7 @@ screens:
         path: pics/a.png
       - name: go
         width: 160
-        type: button
-        style: win31
-        action: run
-        target: "notepad.exe a.txt"
+        type: textlabel
         text: Edit
         color: "#f80"
       - name: cpu
@@ -567,26 +614,13 @@ screens:
         let main = &c.screens[0];
         assert_eq!(main.sections.iter().map(|s| s.width).sum::<u32>(), 640);
         assert_eq!(main.sections[0].kind, Kind::Image { path: PathBuf::from("/base/pics/a.png") });
-        let Kind::Button(b) = &main.sections[1].kind else { panic!() };
-        assert_eq!(b.style, ButtonStyle::Win31);
-        assert_eq!(b.action, Action::Run { target: "notepad.exe a.txt".into() });
-        assert_eq!(b.text.as_deref(), Some("Edit"));
-        assert_eq!(b.text_style, TextSpec { font: None, size: None, color: Some(Rgb(255, 136, 0)) });
+        let Kind::TextLabel { text, style } = &main.sections[1].kind else { panic!() };
+        assert_eq!(text, "Edit");
+        assert_eq!(*style, TextSpec { font: None, size: None, color: Some(Rgb(255, 136, 0)) });
         let Kind::Data(d) = &main.sections[2].kind else { panic!() };
         assert_eq!(d.visual, Visual::HistogramSmooth);
         assert_eq!(d.sample_rate, Duration::from_millis(2500));
         assert_eq!(d.text_style.size, Some(20));
-    }
-
-    #[test]
-    fn play_takes_an_optional_audio_path() {
-        let y = |b: &str| format!("screens:\n  a:\n    sections: [{{name: x, width: 50, type: button, action: play{b}}}]\n");
-        let c = parse(&y(", path: sounds/a.wav")).unwrap();
-        let Kind::Button(b) = &c.screens[0].sections[0].kind else { panic!() };
-        assert_eq!(b.action, Action::Play { path: Some(PathBuf::from("/base/sounds/a.wav")) });
-        let c = parse(&y("")).unwrap();
-        let Kind::Button(b) = &c.screens[0].sections[0].kind else { panic!() };
-        assert_eq!(b.action, Action::Play { path: None });
     }
 
     #[test]
@@ -601,13 +635,11 @@ screens:
     fn placeholders_warn_but_parse() {
         let c = parse(
             "screens:\n  a:\n    sections:\n\
-             \x20     - {name: p, width: 50, type: button, action: custom, verb: x}\n\
-             \x20     - {name: q, width: 50, type: button, action: play}\n\
              \x20     - {name: g, width: 50, type: graph}\n\
              \x20     - {name: d, width: 50, type: data, visual: text, source: s}\n",
         )
         .unwrap();
-        assert_eq!(c.warnings().len(), 4, "{:?}", c.warnings());
+        assert_eq!(c.warnings().len(), 2, "{:?}", c.warnings());
     }
 
     #[test]
@@ -646,16 +678,11 @@ screens:
         assert!(err_of(&sec("type: image")).contains("'path' is required"));
         assert!(err_of(&sec("type: textlabel")).contains("'text' is required"));
         assert!(err_of(&sec("type: data")).contains("'visual' is required"));
-        assert!(err_of(&sec("type: button")).contains("'action' is required"));
-        assert!(err_of(&sec("type: button, action: run")).contains("requires a non-empty 'target'"));
         assert!(err_of(&sec("type: image, path: a.png, color: red")).contains("'color' does not apply to type 'image'"));
         assert!(err_of(&sec("type: textlabel, text: t, path: a.png")).contains("'path' does not apply to type 'textlabel'"));
-        assert!(err_of(&sec("type: button, action: run, target: a, verb: v")).contains("'verb' only applies"));
-        assert!(err_of(&sec("type: button, action: custom, target: a")).contains("'target' only applies"));
-        assert!(err_of(&sec("type: button, action: play, target: a")).contains("'target' only applies"));
-        assert!(err_of(&sec("type: button, action: run, target: a, path: a.png")).contains("'path' only applies"));
-        assert!(err_of(&sec("type: button, action: play, style: image, path: a.png")).contains("cannot be combined"));
-        assert!(err_of(&sec("type: button, action: play, style: image")).contains("requires 'path'"));
+        // Buttons are plugins now.
+        assert!(err_of(&sec("type: button")).contains("unknown variant `button`"));
+        assert!(err_of(&sec("type: textlabel, text: t, style: win95")).contains("unknown field `style`"));
         assert!(err_of(&sec("type: nonsense")).contains("nonsense"));
         assert!(err_of(&sec("type: graph, colour: red")).contains("colour"));
     }
@@ -689,6 +716,88 @@ screens:
         assert!(err_of(&sec("3600.5")).contains("sample-rate"));
         assert!(err_of(&sec("0")).contains("sample-rate"));
         assert!(err_of(&sec("-3")).contains("sample-rate"));
+    }
+
+    const PLUGINS: &str = r##"
+sources:
+  cpu:
+    plugin: cpu-load
+    update-interval: 1
+  net:
+    plugin: network-throughput
+screens:
+  main:
+    sections:
+      - name: go
+        width: 160
+        plugin: winbuttons
+        config:
+          target: notepad.exe
+          color: "#f80"
+      - name: graph
+        width: 320
+        plugin: histogram
+        source: cpu.total
+      - name: both
+        width: 160
+        plugin: spectrum
+        source: [cpu, net.up.fast]
+"##;
+
+    #[test]
+    fn plugin_sections_and_sources_parse() {
+        let c = parse(PLUGINS).unwrap();
+        let sources: Vec<_> = c.sources.iter().map(|s| (s.name.as_str(), s.update_interval)).collect();
+        assert_eq!(sources, [("cpu", Duration::from_secs(1)), ("net", Duration::from_secs(5))]);
+        assert_eq!(c.sources[0].config, "");
+        let plugin = |i: usize| match &c.screens[0].sections[i].kind {
+            Kind::Plugin(p) => p.clone(),
+            other => panic!("{other:?}"),
+        };
+        // The block reaches the plugin with its meaning intact.
+        let block: Value = serde_yaml_ng::from_str(&plugin(0).config).unwrap();
+        assert_eq!(block["target"].as_str(), Some("notepad.exe"));
+        assert_eq!(block["color"].as_str(), Some("#f80"));
+        assert!(plugin(0).sources.is_empty());
+        let r = |source: &str, series: Option<&str>| SourceRef { source: source.into(), series: series.map(Into::into) };
+        assert_eq!(plugin(1).sources, [r("cpu", Some("total"))]);
+        assert_eq!(plugin(2).sources, [r("cpu", None), r("net", Some("up.fast"))]);
+        assert_eq!(c.warnings(), ["data sources are not run yet"]);
+    }
+
+    #[test]
+    fn plugin_sections_and_sources_are_validated() {
+        let sec = |body: &str| {
+            format!("sources:\n  cpu: {{plugin: p}}\nscreens:\n  a:\n    sections:\n      - {{name: x, width: 50, {body}}}\n")
+        };
+        let check = |body: &str, want: &str| {
+            let e = err_of(&sec(body));
+            assert!(e.contains(want), "{body}: {e}");
+        };
+        assert!(parse(&sec("plugin: p, config: ~")).is_ok());
+        check("config: {a: 1}", "either 'type' or 'plugin'");
+        check("plugin: p, type: textlabel, text: t", "cannot both be set");
+        check("plugin: ''", "'plugin' must not be empty");
+        check("plugin: p, text: hi", "'text' does not apply to a plugin section");
+        check("plugin: p, source: gpu", "source 'gpu' is not declared");
+        check("plugin: p, source: []", "'source' must be a name");
+        check("plugin: p, source: 5", "'source' must be a name");
+        check("plugin: p, source: cpu.", "'source' must be a name");
+        check("type: textlabel, text: t, config: {a: 1}", "'config' only applies");
+        check("type: textlabel, text: t, source: cpu", "'source' does not apply");
+        check("type: graph, source: [cpu]", "'source' must be a name");
+
+        let source = |body: &str| format!("sources:\n  {body}\nscreens:\n  a:\n    sections: [{{name: x, width: 50, type: graph}}]\n");
+        let check = |body: &str, want: &str| {
+            let e = err_of(&source(body));
+            assert!(e.contains(want), "{body}: {e}");
+        };
+        check("a.b: {plugin: p}", "cannot contain a dot");
+        check("a: {}", "plugin");
+        check("a: {plugin: ''}", "'plugin' must not be empty");
+        check("a: {plugin: p, update-interval: 0.05}", "update-interval 0.05");
+        check("a: {plugin: p, sample-rate: 1}", "sample-rate");
+        check("a: {plugin: p}\n  a: {plugin: q}", "duplicate source 'a'");
     }
 
     #[test]

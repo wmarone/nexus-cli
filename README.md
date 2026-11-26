@@ -64,6 +64,67 @@ are not supported.
 
 Close iCUE first. If it is running it will compete for the display.
 
+### Plugins
+
+With `--config`, native libraries (`.dll` on Windows, `.so` on Linux) are
+loaded from a `plugins` folder next to the executable, in order of file name.
+The interface is the [`nexus-plugin-api`](../nexus-plugin-api) crate.
+
+A section names a plugin with `plugin:` instead of `type:`. Its `config` block
+is for the plugin, and `source` names data sources declared in `sources`.
+
+All buttons and scroll bars are plugins. Build them in
+[`nexus-plugins`](../nexus-plugins) and copy the libraries into the `plugins`
+folder. A button that runs a program looks like this:
+
+```yaml
+- name: notepad
+  width: 160
+  plugin: winbuttons
+  config:
+    target: notepad.exe
+    text: Notepad
+```
+
+A visual with a data source looks like this:
+
+```yaml
+sources:
+  cpu:
+    plugin: cpu-load
+    update-interval: 1     # seconds, 0.1 to 3600; default 5
+screens:
+  main:
+    sections:
+      - name: graph
+        width: 320
+        plugin: histogram
+        source: cpu.total  # or `cpu`, or a list
+        config:
+          style: smooth
+```
+
+A library that cannot be used, a plugin name that is already taken, or a
+section or source whose plugin is not available is reported on stderr, and the
+application carries on. Affected sections are marked on the display.
+
+Each section's plugin runs on its own thread, so a slow one only keeps its own
+section waiting. Data sources are not run yet, so visuals that name a `source`
+are marked unavailable.
+
+**Touch:** on a button or scroll bar, reports are held for up to 100 ms. A
+finger that moves more than 16 px at flick speed changes screen; anything else
+goes to the plugin. Until a plugin has drawn its first picture, its section
+behaves like empty space.
+
+**Errors:** a plugin that fails to start, panics or returns a bad picture is
+shut down, and its section shows why. After any other error the message shows
+for 3 seconds and the plugin carries on, unless drawing fails three times in a
+row.
+
+Plugins are trusted code running inside the application. Only install ones you
+trust.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -78,8 +139,9 @@ Close iCUE first. If it is running it will compete for the display.
 ### Development aid
 
 If `NEXUS_DUMP_BMP` is set to a file path, the rendered frame is written there
-as a 640x48 BMP and the device is not touched. An animation is written as
-`name-0000.bmp`, `name-0001.bmp`, and so on, one per frame. This is for
+as a 640x48 BMP and the device is not touched. With `--config` there is one
+file per screen, showing each plugin's first picture. An animation is written
+as `name-0000.bmp`, `name-0001.bmp`, and so on, one per frame. This is for
 checking the rendering without hardware, and `--play` works this way on any
 platform. It is an environment variable, not a CLI argument.
 
@@ -112,6 +174,9 @@ src/
   media.rs           GIF / APNG / WebP decoding into 640x48 frames (pure Rust)
   player.rs          paces frames by their delays, loops, honors the stop flag
   text.rs            TextRasterizer trait, TextStyle and the TextLayer overlay
+  plugins.rs         loads plugin libraries and keeps the registry
+  instance.rs        one thread per plugin instance: calls, pictures, failures
+  host.rs            services for plugins: text rendering, render requests
   error.rs           PlatformError and exit codes
   platform/
     mod.rs           selects the backend by target OS

@@ -260,6 +260,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -293,6 +303,8 @@ dependencies = [
  "fontdue",
  "gif",
  "image-webp",
+ "libloading",
+ "nexus-plugin-api",
  "nexus-rs",
  "png",
  "serde",
@@ -300,6 +312,10 @@ dependencies = [
  "windows",
  "windows-sys",
 ]
+
+[[package]]
+name = "nexus-plugin-api"
+version = "0.1.0"
 
 [[package]]
 name = "nexus-rs"

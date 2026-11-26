@@ -3,10 +3,12 @@ mod cli;
 mod config;
 mod error;
 mod framebuffer;
-mod launch;
+mod host;
+mod instance;
 mod media;
 mod platform;
 mod player;
+mod plugins;
 mod render;
 mod runner;
 mod text;
@@ -14,6 +16,7 @@ mod text;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -22,6 +25,9 @@ use error::PlatformError;
 use framebuffer::Framebuffer;
 use media::Animation;
 use text::{TextRasterizer, TextStyle};
+
+/// How long `NEXUS_DUMP_BMP` waits for plugins to draw.
+const DUMP_WAIT: Duration = Duration::from_secs(2);
 
 /// Set by Ctrl+C so the player can finish the frame it is sending.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -76,34 +82,66 @@ impl<T: nexus_rs::device::Transport<Error = PlatformError>> runner::Device for n
     }
 }
 
-/// `--config`: load and render everything up front. With `NEXUS_DUMP_BMP`,
-/// write one BMP per screen and stop; otherwise run the screens on the
-/// device until Ctrl+C.
+/// Load the plugin libraries, report what loaded and what did not, and return
+/// the registry and the parts of the config that cannot work.
+fn load_plugins(cfg: &config::Config) -> (plugins::Registry, Vec<plugins::Flag>) {
+    let registry = plugins::Registry::beside_executable();
+    for p in registry.plugins() {
+        let [_, a, b, c] = p.version;
+        let kind = plugins::kind_name(p.kind);
+        eprintln!("nexus-cli: loaded {kind} '{}' from {} {a}.{b}.{c}", p.name, p.library);
+    }
+    for problem in registry.problems() {
+        eprintln!("nexus-cli: warning: plugin library {problem}");
+    }
+    let mut flags = registry.check(cfg);
+    flags.extend(plugins::awaiting_data(cfg, &flags));
+    for flag in &flags {
+        eprintln!("nexus-cli: warning: {flag}");
+    }
+    (registry, flags)
+}
+
+/// `--config`: load the config and plugins and render what the application
+/// draws itself. With `NEXUS_DUMP_BMP`, write one BMP per screen, with each
+/// plugin's first picture, and stop; otherwise run the screens on the device
+/// until Ctrl+C.
 fn run_config(path: &Path) -> Result<(), PlatformError> {
     let cfg = config::Config::load(path).map_err(|e| PlatformError::Config(e.0))?;
     for w in cfg.warnings() {
         eprintln!("nexus-cli: warning: {w}");
     }
+    let (registry, flags) = load_plugins(&cfg);
     let mut text = platform::SystemText::new()?;
+    let mut app = app::App::build(&cfg, &flags, &mut text)?;
+
+    // Plugins resolve relative paths against the config file's folder.
+    let full = std::path::absolute(path).map_err(|e| PlatformError::Config(format!("{}: {e}", path.display())))?;
+    let base_dir = full.parent().unwrap_or(&full);
+    let plugin_text = host::TextService::start(platform::SystemText::new)
+        .map_err(|e| PlatformError::Other(format!("cannot start the text thread: {e}")))?;
+    let start = || instance::Instances::start(&cfg, &registry, &flags, base_dir, &plugin_text);
 
     if let Some(base) = std::env::var_os("NEXUS_DUMP_BMP").map(PathBuf::from) {
-        let background = render::background(&cfg.general)?;
-        for s in &cfg.screens {
-            let frame = render::render_screen(s, &background, &mut text)?;
+        let mut instances = start();
+        instances.wait_until_drawn(DUMP_WAIT);
+        instances.deliver(&mut app);
+        instances.shutdown();
+        for (i, s) in cfg.screens.iter().enumerate() {
             let out = screen_dump_path(&base, &s.name);
-            std::fs::write(&out, framebuffer::bmp_from_bgra(&frame))
+            std::fs::write(&out, framebuffer::bmp_from_bgra(app.screen(i)))
                 .map_err(|e| PlatformError::Other(format!("{}: {e}", out.display())))?;
         }
         return Ok(());
     }
 
-    let mut app = app::App::build(&cfg, &mut text)?;
     platform::install_interrupt_flag(&STOP);
+    // The device first, so that no plugin starts if there is nowhere to draw.
     let mut nexus = platform::open()?;
-    runner::run(&mut app, &mut nexus, &STOP, &mut |effect| match effect {
-        app::Effect::Run(cmd) => launch::run(&cmd),
-        app::Effect::Placeholder(msg) => eprintln!("nexus-cli: {msg}"),
-    })
+    let mut instances = start();
+    let result = runner::run(&mut app, &mut nexus, &STOP, &mut instances);
+    instances.shutdown();
+    result
 }
 
 fn run(cli: &Cli) -> Result<(), PlatformError> {

@@ -27,6 +27,17 @@ impl Rect {
     }
 }
 
+/// Draw premultiplied BGRA `src` over premultiplied BGRA `dst` ("source
+/// over"), pixel for pixel.
+pub fn blend_premultiplied(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+        let keep = 255 - s[3] as u32;
+        for i in 0..4 {
+            d[i] = (s[i] as u32 + (d[i] as u32 * keep + 127) / 255).min(255) as u8;
+        }
+    }
+}
+
 /// 640x48 frame, 4 bytes per pixel in B,G,R,A order.
 pub struct Framebuffer {
     data: Vec<u8>,
@@ -113,6 +124,16 @@ mod tests {
         assert_eq!(fb.pixel(639, 47), Some(Rgb(9, 8, 7)));
         fb.set_pixel(640, 0, Rgb(0, 0, 0)); // ignored
         assert_eq!(fb.pixel(640, 0), None);
+    }
+
+    #[test]
+    fn premultiplied_blending() {
+        let mut d = [10, 20, 30, 255, 10, 20, 30, 255, 255, 0, 0, 255, 0, 0, 0, 0];
+        blend_premultiplied(&mut d, &[0, 0, 0, 0, 1, 2, 3, 255, 128, 128, 128, 128, 0, 0, 64, 64]);
+        assert_eq!(d[..4], [10, 20, 30, 255], "transparent changes nothing");
+        assert_eq!(d[4..8], [1, 2, 3, 255], "opaque replaces");
+        assert_eq!(d[8..12], [255, 128, 128, 255], "half over an opaque pixel stays opaque");
+        assert_eq!(d[12..], [0, 0, 64, 64], "over nothing");
     }
 
     #[test]

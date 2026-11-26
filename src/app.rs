@@ -1,25 +1,33 @@
 //! The running display: which screen is showing, what the finger is doing,
 //! and the one buffer that gets sent to the device.
 //!
-//! This is a pure state machine. The caller feeds it touch reports and the
-//! time, and asks for a frame when something changed, so it runs the same
-//! with or without hardware.
+//! This is a pure state machine. The caller feeds it touch reports, plugin
+//! pictures and the time, and asks for a frame when something changed, so it
+//! runs the same with or without hardware.
+//!
+//! Every gesture has one owner: the application, which moves between screens,
+//! or a plugin instance. On a plugin's interactive section the reports are
+//! held until the owner is clear.
 //!
 //! Memory: one 640x48 buffer per screen (the screen at rest), one for the
-//! frame being sent, plus a small pressed-button image per button.
+//! frame being sent.
 
 use nexus_rs::screen::{NEXUS_FRAME_BYTES, NEXUS_HEIGHT, NEXUS_WIDTH};
-use nexus_rs::touch::{GestureKind, GestureTracker, Touch};
+use nexus_rs::touch::Touch;
 
-use crate::config::{Action, Config, Kind};
+use crate::config::{Config, Kind, SectionId};
 use crate::error::PlatformError;
-use crate::framebuffer::Rect;
+use crate::framebuffer::{self, Rect};
+use crate::plugins::Flag;
 use crate::render;
 use crate::text::TextRasterizer;
 
-/// A finger that moves further than this from where it landed is dragging,
-/// not pressing. Matches the library's tap/drag threshold.
+/// A finger that moves further than this from where it landed is dragging.
+/// Matches the library's tap/drag threshold.
 const DRAG_PX: i32 = 16;
+/// How long reports on a plugin's interactive section are held, unless the
+/// finger lifts first.
+pub const HOLD_MS: u64 = 100;
 /// No report for this long while a finger is down means a lift was missed.
 pub const STALE_MS: u64 = 300;
 /// A release faster than this (px per ms) is a flick: it changes screen
@@ -38,27 +46,42 @@ const MIN_SETTLE_MS: f32 = 70.0;
 const BOUNCE_MAX_PX: f32 = 24.0;
 const BOUNCE_SOFTNESS_PX: f32 = 120.0;
 
-/// Something the app wants done outside itself.
+/// Touch events for a plugin instance, oldest first.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Effect {
-    /// Launch a program (`run` action).
-    Run(String),
-    /// A button was tapped whose action is not implemented yet.
-    Placeholder(String),
+pub struct Touches {
+    pub to: SectionId,
+    pub events: Vec<PluginTouch>,
 }
 
-struct ButtonView {
-    name: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Down,
+    Move,
+    Up,
+    /// The gesture ended without a detected lift.
+    Lost,
+}
+
+/// One touch event for a plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginTouch {
+    pub phase: Phase,
+    /// Pixels from the section's left edge; may fall outside the section.
+    pub x: i32,
+}
+
+/// A section that a plugin draws.
+struct PluginView {
+    section: usize,
     rect: Rect,
-    action: Action,
-    /// The button held down: `rect.w` x 48 BGRA.
-    pressed: Vec<u8>,
+    /// A running button or scroll bar, so it takes touches.
+    interactive: bool,
 }
 
 struct ScreenView {
     /// The screen at rest.
     base: Vec<u8>,
-    buttons: Vec<ButtonView>,
+    plugins: Vec<PluginView>,
 }
 
 /// A finger on the strip.
@@ -66,10 +89,21 @@ struct Finger {
     start_x: i32,
     last_x: i32,
     last_seen: u64,
-    /// Button under the finger when it landed.
-    button: Option<usize>,
-    /// Moved too far to be a press.
-    dragged: bool,
+    owner: Owner,
+}
+
+/// Who a gesture belongs to. Once it is not `Held`, it never changes.
+enum Owner {
+    App,
+    /// On a plugin's interactive section, and not yet decided.
+    Held {
+        to: SectionId,
+        /// The section's left edge.
+        left: i32,
+        since: u64,
+        samples: Vec<(u64, i32)>,
+    },
+    Plugin { to: SectionId, left: i32 },
 }
 
 /// Horizontal movement between screens. `offset` is how far the showing
@@ -94,30 +128,28 @@ pub struct App {
     out: Vec<u8>,
     dirty: bool,
     finger: Option<Finger>,
-    tracker: GestureTracker,
-    effects: Vec<Effect>,
+    /// Touch events not yet taken by the caller.
+    touches: Vec<Touches>,
 }
 
 impl App {
-    /// Render every screen and every button's pressed look up front, so
-    /// nothing is drawn while the display is running.
-    pub fn build(cfg: &Config, text: &mut dyn TextRasterizer) -> Result<App, PlatformError> {
+    /// Render every screen up front, so the application draws nothing while
+    /// the display is running.
+    pub fn build(cfg: &Config, flags: &[Flag], text: &mut dyn TextRasterizer) -> Result<App, PlatformError> {
         let background = render::background(&cfg.general)?;
         let mut screens = Vec::new();
         for s in &cfg.screens {
-            let base = render::render_screen(s, &background, text)?;
-            let mut buttons = Vec::new();
-            for (section, rect) in s.sections.iter().zip(render::layout(s)) {
-                if let Kind::Button(b) = &section.kind {
-                    let pressed = render::render_region(section, rect, &background, text, true)
-                        .map_err(|e| PlatformError::Other(format!("screen '{}', section '{}': {e}", s.name, section.name)))?;
-                    buttons.push(ButtonView { name: section.name.clone(), rect, action: b.action.clone(), pressed });
+            let base = render::render_screen(s, &background, flags, text)?;
+            let mut plugins = Vec::new();
+            for (index, (section, rect)) in s.sections.iter().zip(render::layout(s)).enumerate() {
+                if let Kind::Plugin(_) = &section.kind {
+                    plugins.push(PluginView { section: index, rect, interactive: false });
                 }
             }
-            screens.push(ScreenView { base, buttons });
+            screens.push(ScreenView { base, plugins });
         }
         let out = screens[0].base.clone();
-        Ok(App { screens, background, nav: Nav::Idle, offset: 0, current: 0, out, dirty: true, finger: None, tracker: GestureTracker::default(), effects: Vec::new() })
+        Ok(App { screens, background, nav: Nav::Idle, offset: 0, current: 0, out, dirty: true, finger: None, touches: Vec::new() })
     }
 
     /// The frame to send if anything changed since the last call.
@@ -125,40 +157,38 @@ impl App {
         std::mem::take(&mut self.dirty).then_some(self.out.as_slice())
     }
 
+    /// Screen `i` at rest.
+    pub fn screen(&self, i: usize) -> &[u8] {
+        &self.screens[i].base
+    }
+
+    /// A plugin's newest picture (premultiplied BGRA, its section's width x
+    /// 48), and whether its section now takes touches.
+    pub fn show_plugin(&mut self, id: SectionId, picture: &[u8], interactive: bool) {
+        let Some(screen) = self.screens.get_mut(id.screen) else { return };
+        let Some(view) = screen.plugins.iter_mut().find(|p| p.section == id.section) else { return };
+        view.interactive = interactive;
+        let r = view.rect;
+        if picture.len() != r.w * r.h * 4 {
+            return;
+        }
+        for (y, row) in picture.chunks_exact(r.w * 4).enumerate() {
+            let span = (y * NEXUS_WIDTH + r.x) * 4..(y * NEXUS_WIDTH + r.x + r.w) * 4;
+            screen.base[span.clone()].copy_from_slice(&self.background[span.clone()]);
+            framebuffer::blend_premultiplied(&mut screen.base[span], row);
+        }
+        let beside = self.offset != 0 && self.screens.len() > 1 && id.screen == self.neighbor(self.offset);
+        if id.screen == self.current || beside {
+            self.show_offset(self.offset);
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
 
-    pub fn take_effects(&mut self) -> Vec<Effect> {
-        std::mem::take(&mut self.effects)
-    }
-
-    fn button_at(&self, x: i32) -> Option<usize> {
-        self.screens[self.current]
-            .buttons
-            .iter()
-            .position(|b| x >= b.rect.x as i32 && x < (b.rect.x + b.rect.w) as i32)
-    }
-
-    /// Show button `i` held down or at rest.
-    fn show_button(&mut self, i: usize, pressed: bool) {
-        let screen = &self.screens[self.current];
-        let b = &screen.buttons[i];
-        let (src, src_w) = if pressed { (&b.pressed, b.rect.w) } else { (&screen.base, NEXUS_WIDTH) };
-        let src_x = if pressed { 0 } else { b.rect.x };
-        for y in 0..NEXUS_HEIGHT {
-            let from = (y * src_w + src_x) * 4;
-            let to = (y * NEXUS_WIDTH + b.rect.x) * 4;
-            self.out[to..to + b.rect.w * 4].copy_from_slice(&src[from..from + b.rect.w * 4]);
-        }
-        self.dirty = true;
-    }
-
-    /// Is the finger (still) on the button it landed on, and not dragging?
-    fn holding(&self, f: &Finger) -> Option<usize> {
-        let i = f.button?;
-        let r = self.screens[self.current].buttons[i].rect;
-        (!f.dragged && f.last_x >= r.x as i32 && f.last_x < (r.x + r.w) as i32).then_some(i)
+    pub fn take_touches(&mut self) -> Vec<Touches> {
+        std::mem::take(&mut self.touches)
     }
 
     /// True while a settle animation is running, so the caller keeps
@@ -237,68 +267,119 @@ impl App {
     /// Feed one touch report. `now_ms` is any steadily increasing clock.
     pub fn touch(&mut self, now_ms: u64, t: Touch) {
         self.finish_settle(); // a new touch catches a settling screen at its destination
-        let gesture = self.tracker.feed(now_ms, t);
-        if t.is_lift() {
-            let finger = self.finger.take();
-            if matches!(self.nav, Nav::Dragging { .. }) {
-                self.release_drag(now_ms);
-                return;
-            }
-            if let (Some(f), Some(g)) = (finger, gesture) {
-                if let (Some(i), GestureKind::Tap) = (f.button, g.kind) {
-                    if self.holding(&f) == Some(i) {
-                        self.show_button(i, false);
-                        self.fire(i);
-                    }
-                }
-                // Released off the button: it was already shown at rest.
+        let x = t.x as i32;
+        let Some(f) = &mut self.finger else {
+            if !t.is_lift() {
+                let owner = self.plugin_at(now_ms, x).unwrap_or(Owner::App);
+                self.finger = Some(Finger { start_x: x, last_x: x, last_seen: now_ms, owner });
             }
             return;
+        };
+        if !matches!(f.owner, Owner::App) {
+            self.plugin_touch(now_ms, t);
+            return;
         }
-
-        let x = t.x as i32;
-        let before = self.finger.as_ref().and_then(|f| self.holding(f));
-        let landing = self.finger.is_none();
-        if landing {
-            self.finger = Some(Finger { start_x: x, last_x: x, last_seen: now_ms, button: self.button_at(x), dragged: false });
+        if t.is_lift() {
+            self.finger = None;
+            self.release_drag(now_ms);
+            return;
         }
-        let f = self.finger.as_mut().expect("finger set above");
         f.last_x = x;
         f.last_seen = now_ms;
-        if (x - f.start_x).abs() > DRAG_PX {
-            f.dragged = true;
+        let travel = x - f.start_x;
+        if travel.abs() > DRAG_PX && !matches!(self.nav, Nav::Dragging { .. }) {
+            self.nav = Nav::Dragging { samples: Vec::new() };
         }
-        let (start_x, dragged) = (f.start_x, f.dragged);
-        let after = self.finger.as_ref().and_then(|f| self.holding(f));
-        if before != after {
-            if let Some(i) = before {
-                self.show_button(i, false);
-            }
-            if let Some(i) = after {
-                self.show_button(i, true);
-            }
-        }
-        if landing {
-            if let Some(i) = after {
-                self.show_button(i, true);
-            }
-        }
-
-        if dragged {
-            if !matches!(self.nav, Nav::Dragging { .. }) {
-                self.nav = Nav::Dragging { samples: Vec::new() };
-            }
-            if let Nav::Dragging { samples } = &mut self.nav {
-                samples.push((now_ms, x));
-                samples.retain(|(t, _)| now_ms - t <= VELOCITY_WINDOW_MS * 2);
-            }
-            let off = self.drag_offset(x - start_x);
-            self.show_offset(off);
+        // Once dragging, the screen follows even back near the start.
+        if let Nav::Dragging { samples } = &mut self.nav {
+            samples.push((now_ms, x));
+            samples.retain(|(t, _)| now_ms - t <= VELOCITY_WINDOW_MS * 2);
+            self.show_offset(self.drag_offset(travel));
         }
     }
 
-    /// Time passing: advances a settle animation, and cancels a finger that
-    /// has gone quiet (a lift we never saw).
+    /// A new finger at `x` on a plugin's interactive section.
+    fn plugin_at(&self, now_ms: u64, x: i32) -> Option<Owner> {
+        let view = self.screens[self.current]
+            .plugins
+            .iter()
+            .find(|p| p.interactive && x >= p.rect.x as i32 && x < (p.rect.x + p.rect.w) as i32)?;
+        let to = SectionId { screen: self.current, section: view.section };
+        Some(Owner::Held { to, left: view.rect.x as i32, since: now_ms, samples: vec![(now_ms, x)] })
+    }
+
+    /// A report for a finger that is held, or that a plugin owns.
+    fn plugin_touch(&mut self, now_ms: u64, t: Touch) {
+        let Some(mut f) = self.finger.take() else { return };
+        let lifted = t.is_lift();
+        let moved = !lifted && t.x as i32 != f.last_x;
+        if !lifted {
+            f.last_x = t.x as i32;
+            f.last_seen = now_ms;
+        }
+        match &mut f.owner {
+            Owner::Held { since, samples, .. } => {
+                if !lifted {
+                    samples.push((now_ms, f.last_x));
+                }
+                if lifted || now_ms.saturating_sub(*since) >= HOLD_MS {
+                    self.decide(f, now_ms, lifted);
+                    return;
+                }
+            }
+            &mut Owner::Plugin { to, left } => {
+                let phase = if lifted { Some(Phase::Up) } else { moved.then_some(Phase::Move) };
+                if let Some(phase) = phase {
+                    let events = vec![PluginTouch { phase, x: f.last_x - left }];
+                    self.touches.push(Touches { to, events });
+                }
+            }
+            Owner::App => {}
+        }
+        if !lifted {
+            self.finger = Some(f);
+        }
+    }
+
+    /// Give a held gesture its owner. A finger that has moved and is at flick
+    /// speed is changing screens; anything else is the plugin's, which gets
+    /// everything held so far.
+    fn decide(&mut self, mut f: Finger, now_ms: u64, lifted: bool) {
+        let Owner::Held { to, left, samples, .. } = std::mem::replace(&mut f.owner, Owner::App) else {
+            self.finger = Some(f);
+            return;
+        };
+        let travel = f.last_x - f.start_x;
+        let speed = Self::velocity(&samples);
+        if travel.abs() > DRAG_PX && speed.abs() >= FLICK_PX_PER_MS && speed.signum() == (travel as f32).signum() {
+            self.nav = Nav::Dragging { samples };
+            self.show_offset(self.drag_offset(travel));
+            if lifted {
+                self.release_drag(now_ms);
+            } else {
+                self.finger = Some(f);
+            }
+            return;
+        }
+        let mut events = vec![PluginTouch { phase: Phase::Down, x: f.start_x - left }];
+        let mut last = f.start_x;
+        for &(_, x) in &samples[1..] {
+            if x != last {
+                events.push(PluginTouch { phase: Phase::Move, x: x - left });
+                last = x;
+            }
+        }
+        if lifted {
+            events.push(PluginTouch { phase: Phase::Up, x: last - left });
+        } else {
+            f.owner = Owner::Plugin { to, left };
+            self.finger = Some(f);
+        }
+        self.touches.push(Touches { to, events });
+    }
+
+    /// Time passing: advances a settle animation, decides who owns a held
+    /// finger, and ends a finger that has gone quiet (a lift we never saw).
     pub fn tick(&mut self, now_ms: u64) {
         if let Nav::Settling { from, to, start, duration } = self.nav {
             let t = (now_ms.saturating_sub(start) as f32 / duration).min(1.0);
@@ -311,24 +392,19 @@ impl App {
             }
             return;
         }
-        let stale = self.finger.as_ref().is_some_and(|f| now_ms.saturating_sub(f.last_seen) > STALE_MS);
-        if stale {
-            if let Some(i) = self.finger.as_ref().and_then(|f| self.holding(f)) {
-                self.show_button(i, false);
+        let held_long_enough = self.finger.as_ref().is_some_and(|f| {
+            matches!(f.owner, Owner::Held { since, .. } if now_ms.saturating_sub(since) >= HOLD_MS)
+        });
+        if held_long_enough && let Some(f) = self.finger.take() {
+            self.decide(f, now_ms, false);
+        }
+        if let Some(f) = self.finger.take_if(|f| now_ms.saturating_sub(f.last_seen) > STALE_MS) {
+            if let Owner::Plugin { to, left } = f.owner {
+                let events = vec![PluginTouch { phase: Phase::Lost, x: f.last_x - left }];
+                self.touches.push(Touches { to, events });
             }
-            self.finger = None;
-            self.tracker = GestureTracker::default();
             self.release_drag(now_ms);
         }
-    }
-
-    fn fire(&mut self, button: usize) {
-        let b = &self.screens[self.current].buttons[button];
-        self.effects.push(match &b.action {
-            Action::Run { target } => Effect::Run(target.clone()),
-            Action::Play { .. } => Effect::Placeholder(format!("button '{}': action 'play' is not implemented yet", b.name)),
-            Action::Custom { .. } => Effect::Placeholder(format!("button '{}': action 'custom' is not implemented yet", b.name)),
-        });
     }
 }
 
@@ -374,17 +450,17 @@ mod tests {
         }
     }
 
-    /// Button A at x 0..100, a label at 100..200, button B at 200..300.
+    /// One screen of three outlined boxes, 100 px each.
     fn app() -> App {
         let c = Config::parse(
             "screens:\n  a:\n    sections:\n\
-             \x20     - {name: A, width: 100, type: button, style: win95, action: run, target: 'echo a'}\n\
-             \x20     - {name: L, width: 100, type: textlabel, text: x}\n\
-             \x20     - {name: B, width: 100, type: button, style: win95, action: custom}\n",
+             \x20     - {name: A, width: 100, type: graph}\n\
+             \x20     - {name: B, width: 100, type: graph}\n\
+             \x20     - {name: C, width: 100, type: graph}\n",
             Path::new("."),
         )
         .unwrap();
-        let mut a = App::build(&c, &mut NoText).unwrap();
+        let mut a = App::build(&c, &[], &mut NoText).unwrap();
         assert!(a.frame_if_changed().is_some()); // the first frame
         a
     }
@@ -415,106 +491,38 @@ mod tests {
     }
 
     #[test]
-    fn tap_fires_on_release_not_on_press() {
-        let mut a = app();
-        a.touch(0, down(50));
-        assert!(a.take_effects().is_empty());
-        a.touch(10, down(50));
-        a.touch(20, LIFT);
-        assert_eq!(a.take_effects(), [Effect::Run("echo a".into())]);
-        assert!(a.take_effects().is_empty());
-    }
-
-    #[test]
-    fn pressed_button_looks_different_only_inside_its_rect() {
-        let mut a = app();
-        let rest = out(&a);
-        a.touch(0, down(50));
-        assert!(a.frame_if_changed().is_some());
-        let held = out(&a);
-        assert_ne!(held, rest);
-        for y in 0..48 {
-            for x in 0..640 {
-                let i = (y * 640 + x) * 4;
-                if x >= 100 {
-                    assert_eq!(held[i..i + 4], rest[i..i + 4], "({x},{y}) outside the button changed");
-                }
-            }
-        }
-        a.touch(10, LIFT);
-        assert_eq!(out(&a), rest, "release restores the resting look");
-    }
-
-    #[test]
-    fn tap_on_a_label_or_empty_space_does_nothing() {
+    fn a_tap_on_what_the_application_draws_does_nothing() {
         let mut a = app();
         gesture(&mut a, &[150, 150, 150]);
         gesture(&mut a, &[500, 500]);
-        assert!(a.take_effects().is_empty());
+        assert!(a.take_touches().is_empty());
         assert!(a.frame_if_changed().is_none());
-    }
-
-    #[test]
-    fn sliding_off_cancels_and_sliding_back_re_arms() {
-        let mut a = app();
-        let rest = out(&a);
-        a.touch(0, down(90));
-        a.touch(10, down(105)); // off the button, but within the drag distance
-        assert_eq!(out(&a), rest, "no longer shown pressed");
-        a.touch(20, LIFT);
-        assert!(a.take_effects().is_empty(), "released off the button");
-
-        a.touch(100, down(90));
-        a.touch(110, down(103));
-        a.touch(120, down(95)); // back on
-        assert_ne!(out(&a), rest);
-        a.touch(130, LIFT);
-        assert_eq!(a.take_effects(), [Effect::Run("echo a".into())]);
-    }
-
-    #[test]
-    fn dragging_never_presses_or_fires() {
-        let mut a = app();
-        let rest = out(&a);
-        gesture(&mut a, &[10, 40, 70, 90, 60, 30, 50]); // wanders, travels > 16 px, ends on the button
-        assert!(a.take_effects().is_empty());
-        settle(&mut a, 100); // this is a one-screen config: the bounce plays out
-        assert_eq!(out(&a), rest);
-    }
-
-    #[test]
-    fn tracking_dropout_keeps_the_press() {
-        let mut a = app();
-        a.touch(0, down(50));
-        a.touch(10, Touch { down: false, x: 50, flags: 4 }); // dropout, not a lift
-        a.touch(20, down(50));
-        a.touch(30, LIFT);
-        assert_eq!(a.take_effects().len(), 1);
-    }
-
-    #[test]
-    fn a_missed_lift_cancels_the_press() {
-        let mut a = app();
-        let rest = out(&a);
-        a.touch(0, down(50));
-        assert_ne!(out(&a), rest);
-        a.tick(STALE_MS - 1);
-        assert_ne!(out(&a), rest, "still held");
-        a.tick(STALE_MS + 1);
-        assert_eq!(out(&a), rest);
-        a.touch(1000, LIFT); // the late lift is a stray
-        assert!(a.take_effects().is_empty());
-        // And a fresh tap works afterwards.
-        gesture(&mut a, &[250, 250]);
-        assert_eq!(a.take_effects(), [Effect::Placeholder("button 'B': action 'custom' is not implemented yet".into())]);
     }
 
     #[test]
     fn stray_lift_is_ignored() {
         let mut a = app();
         a.touch(0, LIFT);
-        assert!(a.take_effects().is_empty());
+        assert!(a.take_touches().is_empty());
         assert!(a.frame_if_changed().is_none());
+    }
+
+    #[test]
+    fn a_tracking_dropout_is_not_a_lift() {
+        let dropout = |x| Touch { down: false, x, flags: 4 };
+        let mut a = plugin_app();
+        a.touch(0, down(50));
+        a.touch(10, dropout(50));
+        a.touch(20, down(50));
+        a.touch(30, LIFT);
+        assert_eq!(sent(&mut a), [(Down, 50), (Up, 50)]);
+        let mut a = app();
+        a.touch(0, down(500));
+        a.touch(10, down(450));
+        a.touch(20, dropout(440));
+        a.touch(30, down(430));
+        assert!(!a.animating());
+        assert!(a.offset < 0, "still dragging");
     }
 
     // ---- navigation -------------------------------------------------------
@@ -525,11 +533,11 @@ mod tests {
             "screens:\n\
              \x20 a:\n    sections: [{name: x, width: 640, type: graph}]\n\
              \x20 b:\n    sections: [{name: x, width: 640, type: data, visual: histogram}]\n\
-             \x20 c:\n    sections: [{name: x, width: 640, type: button, style: win95, action: custom}]\n",
+             \x20 c:\n    sections: [{name: x, width: 640, type: data, visual: histogram-smooth}]\n",
             Path::new("."),
         )
         .unwrap();
-        let mut a = App::build(&c, &mut NoText).unwrap();
+        let mut a = App::build(&c, &[], &mut NoText).unwrap();
         assert!(a.frame_if_changed().is_some());
         a
     }
@@ -590,7 +598,6 @@ mod tests {
         settle(&mut a, t);
         assert_eq!(a.current, 1);
         assert_eq!(a.out, base(&a, 1));
-        assert!(a.take_effects().is_empty());
     }
 
     #[test]
@@ -640,19 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn dragging_from_a_button_never_taps_it() {
-        let mut a = nav_app();
-        // Screen c is one big button; get there, then drag across it.
-        let t = drag(&mut a, 100, 560, 2000);
-        settle(&mut a, t);
-        assert_eq!(a.current, 2);
-        let t2 = drag(&mut a, 500, 100, 2000);
-        settle(&mut a, t2 + 5000);
-        assert!(a.take_effects().is_empty());
-    }
-
-    #[test]
-    fn taps_still_work_after_a_settle_and_a_touch_catches_a_settling_screen() {
+    fn a_touch_catches_a_settling_screen() {
         let mut a = nav_app();
         let t = drag(&mut a, 600, 100, 400); // flick to b
         assert!(a.animating());
@@ -718,6 +713,245 @@ mod tests {
         assert_eq!(a.offset, 0);
         assert_eq!(out(&a), rest);
         assert_eq!(a.current, 0);
+    }
+
+    // ---- plugins ----------------------------------------------------------
+
+    /// Two screens. On the first: a running button at 0..100, a visual at
+    /// 100..200, and a plugin that has not started at 200..300.
+    fn plugin_app() -> App {
+        let c = Config::parse(
+            "screens:\n\
+             \x20 a:\n    sections:\n\
+             \x20     - {name: b, width: 100, plugin: p}\n\
+             \x20     - {name: v, width: 100, plugin: p}\n\
+             \x20     - {name: s, width: 100, plugin: p}\n\
+             \x20 z:\n    sections: [{name: x, width: 640, type: graph}]\n",
+            Path::new("."),
+        )
+        .unwrap();
+        let mut a = App::build(&c, &[], &mut NoText).unwrap();
+        a.show_plugin(section(0), &solid(100, [9, 9, 9, 255]), true);
+        a.show_plugin(section(1), &solid(100, [5, 5, 5, 255]), false);
+        a.frame_if_changed();
+        a
+    }
+
+    fn section(i: usize) -> SectionId {
+        SectionId { screen: 0, section: i }
+    }
+
+    fn solid(width: usize, pixel: [u8; 4]) -> Vec<u8> {
+        pixel.repeat(width * 48)
+    }
+
+    /// The touch events sent to the plugin at section 0 since the last call.
+    fn sent(a: &mut App) -> Vec<(Phase, i32)> {
+        a.take_touches()
+            .into_iter()
+            .flat_map(|t| {
+                assert_eq!(t.to, section(0));
+                t.events
+            })
+            .map(|t| (t.phase, t.x))
+            .collect()
+    }
+
+    use Phase::{Down, Lost, Move, Up};
+
+    #[test]
+    fn a_quick_tap_reaches_the_plugin_on_lift() {
+        let mut a = plugin_app();
+        let rest = out(&a);
+        a.touch(0, down(50));
+        a.touch(10, down(50));
+        a.tick(90);
+        assert!(sent(&mut a).is_empty(), "held");
+        a.touch(95, LIFT);
+        assert_eq!(sent(&mut a), [(Down, 50), (Up, 50)]);
+        assert_eq!(out(&a), rest);
+        assert!(!a.animating());
+    }
+
+    #[test]
+    fn after_the_hold_the_plugin_gets_the_held_events_then_live_ones() {
+        let mut a = plugin_app();
+        a.touch(0, down(50));
+        a.touch(40, down(53));
+        a.touch(70, down(53));
+        a.touch(99, down(55));
+        assert!(sent(&mut a).is_empty());
+        a.touch(100, down(56));
+        assert_eq!(sent(&mut a), [(Down, 50), (Move, 53), (Move, 55), (Move, 56)]);
+        a.touch(110, down(56));
+        assert!(sent(&mut a).is_empty(), "no move without movement");
+        a.touch(120, down(60));
+        a.touch(130, LIFT);
+        assert_eq!(sent(&mut a), [(Move, 60), (Up, 60)]);
+    }
+
+    #[test]
+    fn the_hold_ends_on_time_without_further_reports() {
+        let mut a = plugin_app();
+        a.touch(0, down(50));
+        a.tick(HOLD_MS - 1);
+        assert!(sent(&mut a).is_empty());
+        a.tick(HOLD_MS);
+        assert_eq!(sent(&mut a), [(Down, 50)]);
+        a.tick(STALE_MS + 1);
+        assert_eq!(sent(&mut a), [(Lost, 50)]);
+        a.touch(1000, LIFT); // a late lift is a stray
+        assert!(sent(&mut a).is_empty());
+    }
+
+    #[test]
+    fn a_lost_touch_reports_the_last_position() {
+        let mut a = plugin_app();
+        a.touch(0, down(50));
+        a.touch(100, down(52));
+        a.touch(110, down(58));
+        a.tick(111 + STALE_MS);
+        assert_eq!(sent(&mut a), [(Down, 50), (Move, 52), (Move, 58), (Lost, 58)]);
+        // Even when the hold and the silence are noticed together.
+        a.touch(1000, down(20));
+        a.tick(2000);
+        assert_eq!(sent(&mut a), [(Down, 20), (Lost, 20)]);
+    }
+
+    #[test]
+    fn a_flick_on_a_plugin_changes_screen_and_the_plugin_hears_nothing() {
+        // Lifting within the hold, and still down when it ends.
+        for lift_at in [60, 160] {
+            let mut a = plugin_app();
+            let steps = (lift_at / 10).min(12);
+            for i in 0..steps {
+                a.touch(i * 10, down(90 - i as u16 * 7));
+            }
+            a.touch(lift_at, LIFT);
+            assert!(sent(&mut a).is_empty(), "lift at {lift_at}");
+            settle(&mut a, lift_at);
+            assert_eq!(a.current, 1, "lift at {lift_at}");
+        }
+    }
+
+    #[test]
+    fn once_a_flick_is_decided_the_screen_follows_the_finger() {
+        let mut a = plugin_app();
+        for i in 0..=10u64 {
+            a.touch(i * 10, down(90 - i as u16 * 6));
+        }
+        assert_eq!(a.offset, -60);
+        a.touch(110, down(10));
+        assert_eq!(a.offset, -80);
+    }
+
+    #[test]
+    fn slow_drags_and_short_fast_moves_belong_to_the_plugin() {
+        let mut a = plugin_app();
+        // 30 px at 0.3 px/ms.
+        for i in 0..=10u64 {
+            a.touch(i * 10, down(40 + i as u16 * 3));
+        }
+        let got = sent(&mut a);
+        assert_eq!((got[0], *got.last().unwrap()), ((Down, 40), (Move, 70)));
+        // It keeps the gesture however fast it gets, and off the section.
+        a.touch(110, down(300));
+        a.touch(120, down(5));
+        a.touch(130, LIFT);
+        assert_eq!(sent(&mut a), [(Move, 300), (Move, 5), (Up, 5)]);
+        assert_eq!((a.offset, a.current), (0, 0));
+        // 16 px is not a drag, however fast.
+        a.touch(1000, down(40));
+        a.touch(1010, down(56));
+        a.touch(1020, LIFT);
+        assert_eq!(sent(&mut a), [(Down, 40), (Move, 56), (Up, 56)]);
+    }
+
+    #[test]
+    fn fast_movement_back_toward_the_start_is_not_a_flick() {
+        let mut a = plugin_app();
+        for (t, x) in [(0, 20u16), (10, 90), (40, 90), (80, 90), (85, 60)] {
+            a.touch(t, down(x));
+        }
+        // Lifts 40 px right of the start, moving left at over 0.4 px/ms.
+        a.touch(86, down(40));
+        a.touch(90, LIFT);
+        let got = sent(&mut a);
+        assert_eq!(got.last(), Some(&(Up, 40)), "{got:?}");
+        assert_eq!((a.offset, a.current), (0, 0));
+    }
+
+    #[test]
+    fn positions_are_relative_to_the_section() {
+        let mut a = plugin_app();
+        a.show_plugin(section(1), &solid(100, [5, 5, 5, 255]), true);
+        a.touch(0, down(150));
+        a.tick(HOLD_MS);
+        a.touch(110, down(90));
+        let touches = a.take_touches();
+        let last = touches.last().expect("a move");
+        assert_eq!((last.to, last.events[0].x), (section(1), -10));
+    }
+
+    #[test]
+    fn sections_that_take_no_touch_leave_the_gesture_to_the_app() {
+        // The visual, then the plugin that has not drawn yet: drags move the
+        // screen at once.
+        for x in [190u16, 290] {
+            let mut a = plugin_app();
+            a.touch(0, down(x));
+            a.touch(100, down(x - 30));
+            assert_eq!(a.offset, -30, "from {x}");
+            assert!(a.take_touches().is_empty());
+        }
+        // A plugin that fails stops taking touches.
+        let mut a = plugin_app();
+        a.show_plugin(section(0), &solid(100, [0, 0, 64, 255]), false);
+        a.touch(0, down(50));
+        a.touch(10, LIFT);
+        assert!(a.take_touches().is_empty());
+    }
+
+    #[test]
+    fn plugin_pictures_are_blended_over_the_background() {
+        let mut a = plugin_app();
+        let px = |buf: &[u8], x: usize| buf[(20 * 640 + x) * 4..][..4].to_vec();
+        assert_eq!(px(a.screen(0), 50), [9, 9, 9, 255]);
+        let before = out(&a);
+        // Half-transparent white over the black background.
+        a.show_plugin(section(0), &solid(100, [128, 128, 128, 128]), true);
+        assert!(a.frame_if_changed().is_some());
+        assert_eq!(px(&a.out, 50), [128, 128, 128, 255]);
+        assert_eq!(px(&a.out, 100), px(&before, 100), "only its own section");
+        // A transparent picture shows the background, not the previous one.
+        a.show_plugin(section(0), &solid(100, [0; 4]), true);
+        assert_eq!(px(&a.out, 50), [0, 0, 0, 255]);
+        // Wrong sizes and unknown sections are ignored.
+        a.frame_if_changed();
+        a.show_plugin(section(0), &solid(99, [1; 4]), true);
+        a.show_plugin(section(3), &solid(100, [1; 4]), true);
+        assert!(a.frame_if_changed().is_none());
+    }
+
+    #[test]
+    fn new_pictures_show_while_screens_move() {
+        let mut a = plugin_app();
+        a.touch(0, down(500));
+        a.touch(100, down(480)); // 20 px left, on empty space
+        a.show_plugin(section(0), &solid(100, [7, 7, 7, 255]), true);
+        assert_eq!(a.out[..4], [7, 7, 7, 255]);
+        assert_eq!(a.offset, -20);
+        // On the screen sliding into view.
+        let mut a = plugin_app();
+        a.touch(0, down(100));
+        a.touch(100, down(500)); // past half way
+        a.touch(110, LIFT);
+        settle(&mut a, 110);
+        assert_eq!(a.current, 1);
+        a.touch(2000, down(500));
+        a.touch(2100, down(400)); // screen 0 enters from the right
+        a.show_plugin(section(0), &solid(100, [6, 6, 6, 255]), true);
+        assert_eq!(a.out[540 * 4..541 * 4], [6, 6, 6, 255]);
     }
 
     #[test]

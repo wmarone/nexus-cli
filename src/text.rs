@@ -41,6 +41,10 @@ impl TextLayer {
         Self { data: vec![0; NEXUS_FRAME_BYTES] }
     }
 
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn data_mut(&mut self) -> &mut [u8] {
         &mut self.data
