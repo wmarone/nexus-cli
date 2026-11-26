@@ -1,13 +1,12 @@
 //! Draws a screen's static appearance into a 640x48 BGRA frame: background,
-//! then each section left to right.
+//! then each section left to right, its items top to bottom.
 //!
 //! Everything here is pure drawing (no device, no clock), so it can be
-//! checked off-device. Data sections show made-up sample values until real
-//! sampling exists, and animated images show their first frame.
+//! checked off-device. Animated images show their first frame.
 
 use nexus_rs::screen::{NEXUS_FRAME_BYTES, NEXUS_HEIGHT, NEXUS_WIDTH};
 
-use crate::config::{Data, General, Kind, Screen, Section, TextSpec, Visual};
+use crate::config::{General, Item, Kind, Screen, TextSpec};
 use crate::error::PlatformError;
 use crate::framebuffer::{Rect, Rgb};
 use crate::media::{self, Sprite};
@@ -15,6 +14,8 @@ use crate::plugins::{Flag, Place};
 use crate::text::{TextRasterizer, TextStyle};
 
 const WHITE: Rgb = Rgb(255, 255, 255);
+/// The size of notes: placeholders and failures.
+const NOTE_PX: usize = 14;
 
 /// The rectangle of each section, left to right, full height.
 pub fn layout(screen: &Screen) -> Vec<Rect> {
@@ -30,6 +31,11 @@ pub fn layout(screen: &Screen) -> Vec<Rect> {
         .collect()
 }
 
+/// The rectangle of one item of the section laid out at `section`.
+pub fn item_rect(section: Rect, item: &Item) -> Rect {
+    Rect { y: section.y + item.top as usize, h: item.height as usize, ..section }
+}
+
 /// The frame every screen starts from: the first frame of
 /// `general.background`, or black.
 pub fn background(general: &General) -> Result<Vec<u8>, PlatformError> {
@@ -43,8 +49,8 @@ fn black() -> Vec<u8> {
     [0, 0, 0, 255].repeat(NEXUS_FRAME_BYTES / 4)
 }
 
-/// Render one screen over `background`. Sections named in `flags` are marked
-/// as unavailable.
+/// Render one screen over `background`. Items named in `flags` are marked as
+/// unavailable.
 pub fn render_screen(
     screen: &Screen,
     background: &[u8],
@@ -53,11 +59,12 @@ pub fn render_screen(
 ) -> Result<Vec<u8>, PlatformError> {
     let mut frame = background.to_vec();
     for (section, rect) in screen.sections.iter().zip(layout(screen)) {
-        let flagged = flags.iter().any(|f| {
-            matches!(&f.place, Place::Section { screen: sc, section: se } if *sc == screen.name && *se == section.name)
-        });
-        render_section(&mut Ctx { frame: &mut frame, text }, section, rect, flagged)
-            .map_err(|e| with_context(e, &screen.name, &section.name))?;
+        for (index, item) in section.items.iter().enumerate() {
+            let place = Place::item(screen, section, index);
+            let flagged = flags.iter().any(|f| f.place == place);
+            render_item(&mut Ctx { frame: &mut frame, text }, item, item_rect(rect, item), flagged)
+                .map_err(|e| with_context(e, &screen.name, &section.name))?;
+        }
     }
     Ok(frame)
 }
@@ -75,19 +82,16 @@ struct Ctx<'a> {
     text: &'a mut dyn TextRasterizer,
 }
 
-fn render_section(c: &mut Ctx, section: &Section, rect: Rect, flagged: bool) -> Result<(), PlatformError> {
-    match &section.kind {
+fn render_item(c: &mut Ctx, item: &Item, rect: Rect, flagged: bool) -> Result<(), PlatformError> {
+    match &item.kind {
         Kind::Image { path } => {
             let sprite = media::load_sprite(path)?;
             c.blit(&sprite, rect);
         }
-        Kind::TextLabel { text, style } => c.text(text, rect, style, WHITE)?,
-        Kind::Data(d) => draw_data(c, d, &section.name, rect)?,
-        Kind::Graph { .. } => {
-            // Placeholder: an outlined box so the reserved space is visible.
-            c.outline(rect.inset(1), Rgb(96, 96, 96));
-            let small = TextSpec { size: Some(14), ..TextSpec::default() };
-            c.text("graph (placeholder)", rect.inset(3), &small, Rgb(160, 160, 160))?;
+        Kind::TextLabel { text, style } => {
+            // Unsized text shrinks to fit a short stack entry.
+            let size = style.size.unwrap_or_else(|| TextStyle::default().px_height.min(rect.h as u32 * 3 / 4));
+            c.text(text, rect, &TextSpec { size: Some(size), ..style.clone() }, WHITE)?;
         }
         Kind::Plugin(p) if flagged => c.unavailable(rect, &format!("{}: unavailable", p.plugin))?,
         Kind::Plugin(p) => {
@@ -99,30 +103,32 @@ fn render_section(c: &mut Ctx, section: &Section, rect: Rect, flagged: bool) -> 
     Ok(())
 }
 
-/// The opaque `width` x 48 picture of a section whose plugin has failed. If
-/// the note cannot be drawn, the red box still is.
-pub fn failure(width: usize, note: &str, text: &mut dyn TextRasterizer) -> Vec<u8> {
+/// The opaque picture, `width` x `height`, of an item whose plugin has failed.
+/// If the note cannot be drawn, the red box still is.
+pub fn failure(width: usize, height: usize, note: &str, text: &mut dyn TextRasterizer) -> Vec<u8> {
     let mut frame = black();
-    let rect = Rect { x: 0, y: 0, w: width.min(NEXUS_WIDTH), h: NEXUS_HEIGHT };
+    let rect = Rect { x: 0, y: 0, w: width.min(NEXUS_WIDTH), h: height.min(NEXUS_HEIGHT) };
     let _ = Ctx { frame: &mut frame, text }.unavailable(rect, note);
     let (rows, _) = frame.as_chunks::<{ NEXUS_WIDTH * 4 }>();
-    rows.iter().flat_map(|row| &row[..rect.w * 4]).copied().collect()
+    rows.iter().take(rect.h).flat_map(|row| &row[..rect.w * 4]).copied().collect()
 }
 
 // ------------------------------------------------------------------ drawing
 
 impl Ctx<'_> {
-    /// One line of small text inside a section's outline.
-    fn note(&mut self, note: &str, section: Rect, color: Rgb) -> Result<(), PlatformError> {
-        let small = TextSpec { size: Some(14), ..TextSpec::default() };
-        self.text(note, section.inset(3), &small, color)
+    /// One line of small text inside an item's outline.
+    fn note(&mut self, note: &str, area: Rect, color: Rgb) -> Result<(), PlatformError> {
+        // A short item has no room to spare around the text.
+        let inside = area.inset(if area.h >= NOTE_PX + 6 { 3 } else { 1 });
+        let small = TextSpec { size: Some(NOTE_PX.min(inside.h) as u32), ..TextSpec::default() };
+        self.text(note, inside, &small, color)
     }
 
-    /// A red box saying why a section does not work.
-    fn unavailable(&mut self, section: Rect, note: &str) -> Result<(), PlatformError> {
-        self.fill(section.inset(1), Rgb(64, 0, 0));
-        self.outline(section.inset(1), Rgb(224, 48, 48));
-        self.note(note, section, Rgb(255, 160, 160))
+    /// A red box saying why an item does not work.
+    fn unavailable(&mut self, area: Rect, note: &str) -> Result<(), PlatformError> {
+        self.fill(area.inset(1), Rgb(64, 0, 0));
+        self.outline(area.inset(1), Rgb(224, 48, 48));
+        self.note(note, area, Rgb(255, 160, 160))
     }
 
     fn set(&mut self, x: usize, y: usize, Rgb(r, g, b): Rgb) {
@@ -197,54 +203,6 @@ impl Ctx<'_> {
     }
 }
 
-// --------------------------------------------------------------------- data
-
-/// Stand-in for a real sample: smooth, deterministic, in 0.05..=1.
-fn fake_sample(i: usize) -> f32 {
-    let t = i as f32;
-    (0.55 + 0.30 * (t * 0.9).sin() + 0.12 * (t * 2.3).sin()).clamp(0.05, 1.0)
-}
-
-fn draw_data(c: &mut Ctx, d: &Data, section_name: &str, section: Rect) -> Result<(), PlatformError> {
-    let area = section.inset(3);
-    if area.w == 0 || area.h == 0 {
-        return Ok(());
-    }
-    let bright = Rgb(64, 200, 96);
-    let dim = Rgb(28, 90, 44);
-    match d.visual {
-        Visual::Histogram => {
-            const BAR: usize = 4;
-            const GAP: usize = 2;
-            let n = (area.w + GAP) / (BAR + GAP);
-            for i in 0..n {
-                let bar_h = ((fake_sample(i) * area.h as f32).round() as usize).clamp(1, area.h);
-                c.fill(Rect { x: area.x + i * (BAR + GAP), y: area.y + area.h - bar_h, w: BAR, h: bar_h }, bright);
-            }
-        }
-        Visual::HistogramSmooth => {
-            const STEP: usize = 8; // px between samples
-            for dx in 0..area.w {
-                let (i, f) = (dx / STEP, (dx % STEP) as f32 / STEP as f32);
-                let f = (1.0 - (f * std::f32::consts::PI).cos()) / 2.0; // cosine interpolation
-                let v = fake_sample(i) * (1.0 - f) + fake_sample(i + 1) * f;
-                let col_h = ((v * area.h as f32).round() as usize).clamp(1, area.h);
-                let top = area.y + area.h - col_h;
-                c.fill(Rect { x: area.x + dx, y: top, w: 1, h: col_h }, dim);
-                c.set(area.x + dx, top, bright);
-            }
-        }
-        Visual::Numeric => {
-            let value = fake_sample(7) * 100.0;
-            c.text(&format!("{value:.1}"), section, &d.text_style, WHITE)?;
-        }
-        Visual::Text => {
-            c.text(&format!("{section_name}: ok"), section, &d.text_style, WHITE)?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,7 +238,7 @@ mod tests {
 
     #[test]
     fn layout_is_left_to_right() {
-        let c = cfg("      - {name: a, width: 100, type: graph}\n      - {name: b, width: 30, type: graph}\n");
+        let c = cfg("      - {name: a, width: 100, plugin: p}\n      - {name: b, width: 30, plugin: p}\n");
         let l = layout(&c.screens[0]);
         assert_eq!((l[0].x, l[0].w), (0, 100));
         assert_eq!((l[1].x, l[1].w, l[1].h), (100, 30, 48));
@@ -288,7 +246,7 @@ mod tests {
 
     #[test]
     fn unused_width_stays_background() {
-        let c = cfg("      - {name: a, width: 100, type: graph}\n");
+        let c = cfg("      - {name: a, width: 100, plugin: p}\n");
         let bg: Vec<u8> = [10, 20, 30, 255].repeat(NEXUS_FRAME_BYTES / 4);
         let f = render_screen(&c.screens[0], &bg, &[], &mut Recorder::default()).unwrap();
         assert_eq!(px(&f, 500, 24), Rgb(30, 20, 10));
@@ -300,7 +258,7 @@ mod tests {
     fn plugin_sections_show_a_placeholder_and_flags_stand_out() {
         let c = cfg("      - {name: a, width: 100, plugin: one}\n      - {name: b, width: 100, plugin: two}\n");
         let flags = [Flag {
-            place: Place::Section { screen: "a".into(), section: "b".into() },
+            place: Place::Section { screen: "a".into(), section: "b".into(), item: None },
             plugin: "two".into(),
             reason: "not loaded".into(),
         }];
@@ -330,30 +288,38 @@ mod tests {
     }
 
     #[test]
-    fn data_visuals_draw_inside_their_section_only() {
-        for v in ["histogram", "histogram-smooth"] {
-            let c = cfg(&format!(
-                "      - {{name: a, width: 50, type: graph}}\n      - {{name: d, width: 200, type: data, visual: {v}}}\n"
-            ));
-            let f = render(&c, &mut Recorder::default());
-            let lit = |x0: usize, x1: usize| (x0..x1).any(|x| (0..48).any(|y| px(&f, x, y) != BLACK));
-            assert!(lit(50, 250), "{v} drew nothing");
-            assert!(!lit(250, 640), "{v} leaked past its section");
-            assert_eq!(px(&f, 51, 0), BLACK, "{v}: inset keeps the top-left clear");
-        }
+    fn stack_items_are_drawn_where_they_are_placed() {
+        let c = cfg(
+            "      - name: s\n        width: 100\n        stack:\n\
+             \x20         - {type: textlabel, text: tiny, height: 10}\n\
+             \x20         - {plugin: p, height: 20}\n\
+             \x20         - {type: textlabel, text: big, height: 12, size: 30}\n",
+        );
+        let flags = [Flag {
+            place: Place::item(&c.screens[0], &c.screens[0].sections[0], 1),
+            plugin: "p".into(),
+            reason: "not loaded".into(),
+        }];
+        let mut rec = Recorder::default();
+        let f = render_screen(&c.screens[0], &black(), &flags, &mut rec).unwrap();
+        let asked: Vec<_> = rec.0.iter().map(|(t, s)| (t.as_str(), s.rect.y, s.rect.h, s.px_height)).collect();
+        // 3 spare rows above, 3 below.
+        assert_eq!(asked, [("tiny", 3, 10, 7), ("p: unavailable", 16, 14, 14), ("big", 33, 12, 30)]);
+        assert_eq!(px(&f, 1, 14), Rgb(224, 48, 48), "the box outline");
+        assert_eq!(px(&f, 50, 20), Rgb(64, 0, 0));
+        assert_eq!(px(&f, 50, 12), BLACK, "outside the flagged item");
+        assert_eq!(px(&f, 50, 33), BLACK);
     }
 
     #[test]
-    fn numeric_and_text_visuals_ask_for_text() {
-        let c = cfg(
-            "      - {name: n, width: 100, type: data, visual: numeric}\n\
-             \x20     - {name: t, width: 100, type: data, visual: text}\n",
-        );
-        let mut rec = Recorder::default();
-        render(&c, &mut rec);
-        assert_eq!(rec.0.len(), 2);
-        assert!(rec.0[0].0.parse::<f32>().is_ok(), "{}", rec.0[0].0);
-        assert_eq!(rec.0[1].0, "t: ok");
+    fn failure_pictures_fit_the_item() {
+        for (w, h) in [(10, 10), (320, 24), (640, 48)] {
+            let mut rec = Recorder::default();
+            let picture = failure(w, h, "why", &mut rec);
+            assert_eq!(picture.len(), w * h * 4);
+            let s = &rec.0.first().map(|(_, s)| (s.rect.y + s.rect.h, s.px_height));
+            assert!(s.is_none_or(|(bottom, px)| bottom <= h && px <= 14), "{w}x{h}: {s:?}");
+        }
     }
 
     #[test]

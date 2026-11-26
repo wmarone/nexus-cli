@@ -15,7 +15,7 @@ use nexus_plugin_api::{
     PluginDescriptor, PluginKind, PluginVTable, Str, Version,
 };
 
-use crate::config::{Config, Kind};
+use crate::config::{Config, Kind, Screen, Section};
 
 /// The folder next to the executable that holds plugin libraries.
 const DIR_NAME: &str = "plugins";
@@ -35,8 +35,24 @@ pub struct Plugin {
 /// A part of the config that needs a plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
-    Section { screen: String, section: String },
+    Section {
+        screen: String,
+        section: String,
+        /// The entry of a stack, counted from 1.
+        item: Option<usize>,
+    },
     Source(String),
+}
+
+impl Place {
+    /// Item `index` of a section.
+    pub fn item(screen: &Screen, section: &Section, index: usize) -> Place {
+        Place::Section {
+            screen: screen.name.clone(),
+            section: section.name.clone(),
+            item: section.stacked.then_some(index + 1),
+        }
+    }
 }
 
 /// A part of the config whose plugin cannot be used.
@@ -47,13 +63,21 @@ pub struct Flag {
     pub reason: String,
 }
 
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Place::Section { screen, section, item } => {
+                write!(f, "screen '{screen}', section '{section}'")?;
+                item.map_or(Ok(()), |n| write!(f, ", item {n}"))
+            }
+            Place::Source(name) => write!(f, "source '{name}'"),
+        }
+    }
+}
+
 impl fmt::Display for Flag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.place {
-            Place::Section { screen, section } => write!(f, "screen '{screen}', section '{section}'")?,
-            Place::Source(name) => write!(f, "source '{name}'")?,
-        }
-        write!(f, ": plugin '{}': {}", self.plugin, self.reason)
+        write!(f, "{}: plugin '{}': {}", self.place, self.plugin, self.reason)
     }
 }
 
@@ -106,7 +130,7 @@ impl Registry {
         self.plugins.iter().find(|p| p.name == name)
     }
 
-    /// The sources and sections of `cfg` whose plugins cannot be used: not
+    /// The sources and items of `cfg` whose plugins cannot be used: not
     /// loaded, the wrong kind, or drawing from a source that is flagged.
     pub fn check(&self, cfg: &Config) -> Vec<Flag> {
         let not_loaded = || format!("not loaded from {}", self.dir.display());
@@ -123,28 +147,30 @@ impl Registry {
         }
         for screen in &cfg.screens {
             for section in &screen.sections {
-                let Kind::Plugin(wanted) = &section.kind else { continue };
-                let reason = match self.get(&wanted.plugin) {
-                    None => not_loaded(),
-                    Some(p) if p.kind == PluginKind::DATA_SOURCE => {
-                        "is a data source, which cannot be shown in a section".to_string()
-                    }
-                    Some(p) if p.kind != PluginKind::VISUAL && !wanted.sources.is_empty() => {
-                        format!("is a {}, which takes no 'source'", kind_name(p.kind))
-                    }
-                    Some(_) => {
-                        let bad = wanted.sources.iter().find(|r| bad_sources.contains(&r.source.as_str()));
-                        match bad {
-                            Some(r) => format!("its data source '{}' is unavailable", r.source),
-                            None => continue,
+                for (index, item) in section.items.iter().enumerate() {
+                    let Kind::Plugin(wanted) = &item.kind else { continue };
+                    let reason = match self.get(&wanted.plugin) {
+                        None => not_loaded(),
+                        Some(p) if p.kind == PluginKind::DATA_SOURCE => {
+                            "is a data source, which cannot be shown in a section".to_string()
                         }
-                    }
-                };
-                flags.push(Flag {
-                    place: Place::Section { screen: screen.name.clone(), section: section.name.clone() },
-                    plugin: wanted.plugin.clone(),
-                    reason,
-                });
+                        Some(p) if p.kind != PluginKind::VISUAL && section.stacked => {
+                            format!("is a {}, which cannot be stacked", kind_name(p.kind))
+                        }
+                        Some(p) if p.kind != PluginKind::VISUAL && !wanted.sources.is_empty() => {
+                            format!("is a {}, which takes no 'source'", kind_name(p.kind))
+                        }
+                        Some(_) => {
+                            let bad = wanted.sources.iter().find(|r| bad_sources.contains(&r.source.as_str()));
+                            match bad {
+                                Some(r) => format!("its data source '{}' is unavailable", r.source),
+                                None => continue,
+                            }
+                        }
+                    };
+                    let place = Place::item(screen, section, index);
+                    flags.push(Flag { place, plugin: wanted.plugin.clone(), reason });
+                }
             }
         }
         flags
@@ -222,22 +248,6 @@ impl Registry {
         }
         self.plugins.push(Plugin { name, kind: descriptor.kind, version, library: library.to_string(), vtable });
     }
-}
-
-/// Visuals that cannot run because data sources are not run yet.
-pub fn awaiting_data(cfg: &Config, already: &[Flag]) -> Vec<Flag> {
-    let mut flags = Vec::new();
-    for screen in &cfg.screens {
-        for section in &screen.sections {
-            let Kind::Plugin(wanted) = &section.kind else { continue };
-            let place = Place::Section { screen: screen.name.clone(), section: section.name.clone() };
-            if !wanted.sources.is_empty() && !already.iter().any(|f| f.place == place) {
-                let reason = "data sources are not run yet".to_string();
-                flags.push(Flag { place, plugin: wanted.plugin.clone(), reason });
-            }
-        }
-    }
-    flags
 }
 
 /// The libraries in `dir`, in the order they are loaded.
@@ -582,7 +592,8 @@ mod tests {
              \x20     - {name: shown-source, width: 10, plugin: src}\n\
              \x20     - {name: fed-button, width: 10, plugin: btn, source: good}\n\
              \x20     - {name: starved, width: 10, plugin: vis, source: [good, gone.x]}\n\
-             \x20     - {name: text, width: 10, type: textlabel, text: t}\n",
+             \x20     - {name: text, width: 10, type: textlabel, text: t}\n\
+             \x20     - {name: pile, width: 10, stack: [{plugin: vis, height: 10}, {plugin: btn, height: 10}]}\n",
             Path::new("."),
         )
         .unwrap();
@@ -594,6 +605,7 @@ mod tests {
             "screen 'a', section 'shown-source': plugin 'src': is a data source",
             "screen 'a', section 'fed-button': plugin 'btn': is a button, which takes no 'source'",
             "screen 'a', section 'starved': plugin 'vis': its data source 'gone' is unavailable",
+            "screen 'a', section 'pile', item 2: plugin 'btn': is a button, which cannot be stacked",
         ];
         assert_eq!(flags.len(), want.len(), "{flags:#?}");
         for (got, want) in flags.iter().zip(want) {

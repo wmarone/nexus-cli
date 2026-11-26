@@ -64,6 +64,51 @@ are not supported.
 
 Close iCUE first. If it is running it will compete for the display.
 
+### Tabs in a config file
+
+YAML allows only spaces for indentation. If a `--config` file has tabs there,
+nexus-cli names the lines and offers to replace them, keeping the original as
+`<file>.bak`. It makes no offer if it would have to guess what the file means,
+and none if input or messages are redirected.
+
+### Config file
+
+`--config` takes a YAML file describing screens of sections, laid out left to
+right ([`screens.yaml`](screens.yaml) is a sample). A section is 10 to 640 px
+wide and shows an image (`type: image`), a label (`type: textlabel`), a plugin,
+or a stack of these.
+
+### Stacks
+
+Images, labels and visuals can share a section, one above the other:
+
+```yaml
+- name: cores
+  width: 320
+  spacing: just
+  stack:
+    - plugin: histogram
+      source: cpu.core0    # `cpu` is declared in `sources`, as below
+      height: 20
+    - plugin: histogram
+      source: cpu.core1
+      height: 20
+```
+
+A stack holds up to 4 entries, listed top to bottom. Each needs a `height` of at
+least 10 px, and together they use at most 48. Buttons and scroll bars cannot
+be stacked. `spacing` places any rows left over:
+
+| `spacing` | Leftover rows go |
+|---|---|
+| `margin` (default) | half above and half below, the odd one below |
+| `just` | between the entries, the odd ones to the lowest gaps |
+| `top` | below the entries |
+| `bottom` | above the entries |
+
+A label with no `size` shrinks to three quarters of its entry's height, up to
+30 px.
+
 ### Plugins
 
 With `--config`, native libraries (`.dll` on Windows, `.so` on Linux) are
@@ -86,7 +131,8 @@ folder. A button that runs a program looks like this:
     text: Notepad
 ```
 
-A visual with a data source looks like this:
+A visual draws data from sources, which are plugins too, declared by name
+outside any screen:
 
 ```yaml
 sources:
@@ -104,23 +150,29 @@ screens:
           style: smooth
 ```
 
+The application polls each source at once and then every `update-interval`, and
+hands the data to every visual that names it. `source: cpu` selects all of a
+source's series, and `cpu.total` only one. Sources run whether or not their
+visuals are on screen.
+
 A library that cannot be used, a plugin name that is already taken, or a
 section or source whose plugin is not available is reported on stderr, and the
 application carries on. Affected sections are marked on the display.
 
-Each section's plugin runs on its own thread, so a slow one only keeps its own
-section waiting. Data sources are not run yet, so visuals that name a `source`
-are marked unavailable.
+Each instance runs on its own thread, so a slow one only keeps its own section,
+or the visuals it feeds, waiting.
 
 **Touch:** on a button or scroll bar, reports are held for up to 100 ms. A
 finger that moves more than 16 px at flick speed changes screen; anything else
 goes to the plugin. Until a plugin has drawn its first picture, its section
 behaves like empty space.
 
-**Errors:** a plugin that fails to start, panics or returns a bad picture is
-shut down, and its section shows why. After any other error the message shows
-for 3 seconds and the plugin carries on, unless drawing fails three times in a
-row.
+**Errors:** a plugin that fails to start, panics or returns a bad picture or bad
+data is shut down. After any other error the message shows for 3 seconds and the
+plugin carries on, unless drawing or polling fails three times in a row. The
+message appears over the plugin's own area, or for a data source over the
+visuals that use it. A visual is also shut down if one of its sources is, or if
+it names a series that does not exist.
 
 Plugins are trusted code running inside the application. Only install ones you
 trust.
@@ -140,7 +192,8 @@ trust.
 
 If `NEXUS_DUMP_BMP` is set to a file path, the rendered frame is written there
 as a 640x48 BMP and the device is not touched. With `--config` there is one
-file per screen, showing each plugin's first picture. An animation is written
+file per screen, showing each plugin's first picture; with data sources, it
+first collects data for 2 seconds. An animation is written
 as `name-0000.bmp`, `name-0001.bmp`, and so on, one per frame. This is for
 checking the rendering without hardware, and `--play` works this way on any
 platform. It is an environment variable, not a CLI argument.
@@ -174,8 +227,10 @@ src/
   media.rs           GIF / APNG / WebP decoding into 640x48 frames (pure Rust)
   player.rs          paces frames by their delays, loops, honors the stop flag
   text.rs            TextRasterizer trait, TextStyle and the TextLayer overlay
+  tabs.rs            finds tabs in a config file and offers to replace them
   plugins.rs         loads plugin libraries and keeps the registry
   instance.rs        one thread per plugin instance: calls, pictures, failures
+  instance/source.rs data sources: polling, and routing data to visuals
   host.rs            services for plugins: text rendering, render requests
   error.rs           PlatformError and exit codes
   platform/

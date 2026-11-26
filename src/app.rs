@@ -15,7 +15,7 @@
 use nexus_rs::screen::{NEXUS_FRAME_BYTES, NEXUS_HEIGHT, NEXUS_WIDTH};
 use nexus_rs::touch::Touch;
 
-use crate::config::{Config, Kind, SectionId};
+use crate::config::{Config, ItemId, Kind};
 use crate::error::PlatformError;
 use crate::framebuffer::{self, Rect};
 use crate::plugins::Flag;
@@ -49,7 +49,7 @@ const BOUNCE_SOFTNESS_PX: f32 = 120.0;
 /// Touch events for a plugin instance, oldest first.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Touches {
-    pub to: SectionId,
+    pub to: ItemId,
     pub events: Vec<PluginTouch>,
 }
 
@@ -70,9 +70,9 @@ pub struct PluginTouch {
     pub x: i32,
 }
 
-/// A section that a plugin draws.
+/// An item that a plugin draws.
 struct PluginView {
-    section: usize,
+    id: ItemId,
     rect: Rect,
     /// A running button or scroll bar, so it takes touches.
     interactive: bool,
@@ -97,13 +97,13 @@ enum Owner {
     App,
     /// On a plugin's interactive section, and not yet decided.
     Held {
-        to: SectionId,
+        to: ItemId,
         /// The section's left edge.
         left: i32,
         since: u64,
         samples: Vec<(u64, i32)>,
     },
-    Plugin { to: SectionId, left: i32 },
+    Plugin { to: ItemId, left: i32 },
 }
 
 /// Horizontal movement between screens. `offset` is how far the showing
@@ -138,12 +138,16 @@ impl App {
     pub fn build(cfg: &Config, flags: &[Flag], text: &mut dyn TextRasterizer) -> Result<App, PlatformError> {
         let background = render::background(&cfg.general)?;
         let mut screens = Vec::new();
-        for s in &cfg.screens {
+        for (screen, s) in cfg.screens.iter().enumerate() {
             let base = render::render_screen(s, &background, flags, text)?;
             let mut plugins = Vec::new();
-            for (index, (section, rect)) in s.sections.iter().zip(render::layout(s)).enumerate() {
-                if let Kind::Plugin(_) = &section.kind {
-                    plugins.push(PluginView { section: index, rect, interactive: false });
+            for (section, (wanted, rect)) in s.sections.iter().zip(render::layout(s)).enumerate() {
+                for (item, shown) in wanted.items.iter().enumerate() {
+                    if let Kind::Plugin(_) = &shown.kind {
+                        let id = ItemId { screen, section, item };
+                        let rect = render::item_rect(rect, shown);
+                        plugins.push(PluginView { id, rect, interactive: false });
+                    }
                 }
             }
             screens.push(ScreenView { base, plugins });
@@ -162,17 +166,17 @@ impl App {
         &self.screens[i].base
     }
 
-    /// A plugin's newest picture (premultiplied BGRA, its section's width x
-    /// 48), and whether its section now takes touches.
-    pub fn show_plugin(&mut self, id: SectionId, picture: &[u8], interactive: bool) {
+    /// A plugin's newest picture (premultiplied BGRA, the size of its item),
+    /// and whether it now takes touches.
+    pub fn show_plugin(&mut self, id: ItemId, picture: &[u8], interactive: bool) {
         let Some(screen) = self.screens.get_mut(id.screen) else { return };
-        let Some(view) = screen.plugins.iter_mut().find(|p| p.section == id.section) else { return };
+        let Some(view) = screen.plugins.iter_mut().find(|p| p.id == id) else { return };
         view.interactive = interactive;
         let r = view.rect;
         if picture.len() != r.w * r.h * 4 {
             return;
         }
-        for (y, row) in picture.chunks_exact(r.w * 4).enumerate() {
+        for (y, row) in (r.y..).zip(picture.chunks_exact(r.w * 4)) {
             let span = (y * NEXUS_WIDTH + r.x) * 4..(y * NEXUS_WIDTH + r.x + r.w) * 4;
             screen.base[span.clone()].copy_from_slice(&self.background[span.clone()]);
             framebuffer::blend_premultiplied(&mut screen.base[span], row);
@@ -304,8 +308,7 @@ impl App {
             .plugins
             .iter()
             .find(|p| p.interactive && x >= p.rect.x as i32 && x < (p.rect.x + p.rect.w) as i32)?;
-        let to = SectionId { screen: self.current, section: view.section };
-        Some(Owner::Held { to, left: view.rect.x as i32, since: now_ms, samples: vec![(now_ms, x)] })
+        Some(Owner::Held { to: view.id, left: view.rect.x as i32, since: now_ms, samples: vec![(now_ms, x)] })
     }
 
     /// A report for a finger that is held, or that a plugin owns.
@@ -454,9 +457,9 @@ mod tests {
     fn app() -> App {
         let c = Config::parse(
             "screens:\n  a:\n    sections:\n\
-             \x20     - {name: A, width: 100, type: graph}\n\
-             \x20     - {name: B, width: 100, type: graph}\n\
-             \x20     - {name: C, width: 100, type: graph}\n",
+             \x20     - {name: A, width: 100, plugin: p}\n\
+             \x20     - {name: B, width: 100, plugin: p}\n\
+             \x20     - {name: C, width: 100, plugin: p}\n",
             Path::new("."),
         )
         .unwrap();
@@ -531,9 +534,9 @@ mod tests {
     fn nav_app() -> App {
         let c = Config::parse(
             "screens:\n\
-             \x20 a:\n    sections: [{name: x, width: 640, type: graph}]\n\
-             \x20 b:\n    sections: [{name: x, width: 640, type: data, visual: histogram}]\n\
-             \x20 c:\n    sections: [{name: x, width: 640, type: data, visual: histogram-smooth}]\n",
+             \x20 a:\n    sections: [{name: x, width: 640, plugin: p}]\n\
+             \x20 b:\n    sections: [{name: x, width: 300, plugin: p}]\n\
+             \x20 c:\n    sections: [{name: x, width: 100, plugin: p}]\n",
             Path::new("."),
         )
         .unwrap();
@@ -726,7 +729,7 @@ mod tests {
              \x20     - {name: b, width: 100, plugin: p}\n\
              \x20     - {name: v, width: 100, plugin: p}\n\
              \x20     - {name: s, width: 100, plugin: p}\n\
-             \x20 z:\n    sections: [{name: x, width: 640, type: graph}]\n",
+             \x20 z:\n    sections: [{name: x, width: 640, plugin: p}]\n",
             Path::new("."),
         )
         .unwrap();
@@ -737,8 +740,8 @@ mod tests {
         a
     }
 
-    fn section(i: usize) -> SectionId {
-        SectionId { screen: 0, section: i }
+    fn section(i: usize) -> ItemId {
+        ItemId { screen: 0, section: i, item: 0 }
     }
 
     fn solid(width: usize, pixel: [u8; 4]) -> Vec<u8> {
@@ -758,6 +761,29 @@ mod tests {
     }
 
     use Phase::{Down, Lost, Move, Up};
+
+    #[test]
+    fn stacked_pictures_land_on_their_own_rows() {
+        let c = Config::parse(
+            "screens:\n  a:\n    sections:\n\
+             \x20     - {name: gap, width: 100, plugin: p}\n\
+             \x20     - {name: s, width: 100, spacing: just, stack: [{plugin: p, height: 10}, {plugin: p, height: 20}]}\n",
+            Path::new("."),
+        )
+        .unwrap();
+        let mut a = App::build(&c, &[], &mut NoText).unwrap();
+        let id = |item| ItemId { screen: 0, section: 1, item };
+        a.show_plugin(id(0), &[7, 7, 7, 255].repeat(100 * 10), false);
+        a.show_plugin(id(1), &[8, 8, 8, 255].repeat(100 * 20), false);
+        // A picture of the wrong size is ignored.
+        a.show_plugin(id(1), &solid(100, [1, 1, 1, 255]), false);
+        let column: Vec<u8> = (0..48).map(|y| a.screen(0)[(y * 640 + 150) * 4]).collect();
+        assert_eq!(column, [vec![7; 10], vec![0; 18], vec![8; 20]].concat());
+        assert_eq!(a.screen(0)[(5 * 640 + 99) * 4], 0, "its neighbour is untouched");
+        a.touch(0, down(150));
+        a.touch(10, LIFT);
+        assert!(a.take_touches().is_empty());
+    }
 
     #[test]
     fn a_quick_tap_reaches_the_plugin_on_lift() {

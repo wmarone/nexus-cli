@@ -11,6 +11,7 @@ mod player;
 mod plugins;
 mod render;
 mod runner;
+mod tabs;
 mod text;
 
 use std::path::{Path, PathBuf};
@@ -26,7 +27,8 @@ use framebuffer::Framebuffer;
 use media::Animation;
 use text::{TextRasterizer, TextStyle};
 
-/// How long `NEXUS_DUMP_BMP` waits for plugins to draw.
+/// How long `NEXUS_DUMP_BMP` waits for plugins to draw. With data sources it
+/// waits this long in any case, so that visuals have something to show.
 const DUMP_WAIT: Duration = Duration::from_secs(2);
 
 /// Set by Ctrl+C so the player can finish the frame it is sending.
@@ -94,8 +96,7 @@ fn load_plugins(cfg: &config::Config) -> (plugins::Registry, Vec<plugins::Flag>)
     for problem in registry.problems() {
         eprintln!("nexus-cli: warning: plugin library {problem}");
     }
-    let mut flags = registry.check(cfg);
-    flags.extend(plugins::awaiting_data(cfg, &flags));
+    let flags = registry.check(cfg);
     for flag in &flags {
         eprintln!("nexus-cli: warning: {flag}");
     }
@@ -107,10 +108,8 @@ fn load_plugins(cfg: &config::Config) -> (plugins::Registry, Vec<plugins::Flag>)
 /// plugin's first picture, and stop; otherwise run the screens on the device
 /// until Ctrl+C.
 fn run_config(path: &Path) -> Result<(), PlatformError> {
+    tabs::check(path, tabs::ask_terminal);
     let cfg = config::Config::load(path).map_err(|e| PlatformError::Config(e.0))?;
-    for w in cfg.warnings() {
-        eprintln!("nexus-cli: warning: {w}");
-    }
     let (registry, flags) = load_plugins(&cfg);
     let mut text = platform::SystemText::new()?;
     let mut app = app::App::build(&cfg, &flags, &mut text)?;
@@ -124,7 +123,11 @@ fn run_config(path: &Path) -> Result<(), PlatformError> {
 
     if let Some(base) = std::env::var_os("NEXUS_DUMP_BMP").map(PathBuf::from) {
         let mut instances = start();
-        instances.wait_until_drawn(DUMP_WAIT);
+        if instances.has_sources() {
+            std::thread::sleep(DUMP_WAIT);
+        } else {
+            instances.wait_until_drawn(DUMP_WAIT);
+        }
         instances.deliver(&mut app);
         instances.shutdown();
         for (i, s) in cfg.screens.iter().enumerate() {

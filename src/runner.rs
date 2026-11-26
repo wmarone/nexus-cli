@@ -84,7 +84,7 @@ pub fn run<D: Device>(
 mod tests {
     use super::*;
     use crate::app::{Phase, PluginTouch};
-    use crate::config::{Config, SectionId};
+    use crate::config::{Config, ItemId};
     use crate::error::PlatformError;
     use crate::text::{TextLayer, TextRasterizer, TextStyle};
     use std::collections::VecDeque;
@@ -129,7 +129,7 @@ mod tests {
         }
     }
 
-    const SECTION: SectionId = SectionId { screen: 0, section: 0 };
+    const SECTION: ItemId = ItemId { screen: 0, section: 0, item: 0 };
 
     /// A plugin that answers its first touches with a new picture, or with
     /// `restless` has a new one every time round the loop.

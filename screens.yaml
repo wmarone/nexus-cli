@@ -4,6 +4,14 @@ general:
     # Drawn behind every screen; shows through transparent sections.
     background: "tunnel-48.gif"
 
+# Data sources for plugins. They run whether or not they are on screen.
+sources:
+    cpu:
+        # Needs cpu_load.dll in the `plugins` folder.
+        plugin: "cpu-load"
+        # Seconds between samples, 0.1 to 3600; default 5.
+        update-interval: 5
+
 # Screens are listed in swipe order and wrap around.
 screens:
     main:
@@ -13,8 +21,8 @@ screens:
         sections:
             - name: "logo"
               width: 160
-              # A section has a `type` (image, textlabel or data; graph is
-              # accepted as a placeholder) or a `plugin`.
+              # A section has a `type` (image or textlabel) or a `plugin`, or
+              # a `stack` of them.
               type: "image"
               path: "amuro-char-48.gif"
             - name: "launch"
@@ -35,12 +43,13 @@ screens:
                   color: "#000000"
             - name: "cpu"
               width: 320
-              type: "data"
-              # Visual: histogram, histogram-smooth, numeric, text
-              visual: "histogram"
-              sample-rate: 5 # seconds, 0.1 to 3600
-              # Placeholder: how sources are named is not defined yet.
+              # Needs histogram.dll.
+              plugin: "histogram"
+              # `cpu.total` for all processors, or `cpu.core0` and so on.
               source: "cpu.total"
+              config:
+                  # bars (default) or smooth
+                  style: "bars"
     secondary:
         sections:
             - name: "more"
