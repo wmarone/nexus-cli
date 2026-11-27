@@ -61,6 +61,7 @@ impl Framebuffer {
     }
 
     /// Out-of-bounds writes are ignored.
+    #[allow(dead_code)]
     pub fn set_pixel(&mut self, x: usize, y: usize, Rgb(r, g, b): Rgb) {
         if x < Self::WIDTH && y < Self::HEIGHT {
             let i = y * Self::STRIDE + x * 4;
@@ -68,6 +69,7 @@ impl Framebuffer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn pixel(&self, x: usize, y: usize) -> Option<Rgb> {
         (x < Self::WIDTH && y < Self::HEIGHT).then(|| {
             let i = y * Self::STRIDE + x * 4;
@@ -79,11 +81,13 @@ impl Framebuffer {
         &self.data
     }
 
+    #[allow(dead_code)]
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         &mut self.data
     }
 
     /// 32-bit BMP (bottom-up), for inspecting output without a device.
+    #[allow(dead_code)]
     pub fn to_bmp(&self) -> Vec<u8> {
         bmp_from_bgra(&self.data)
     }

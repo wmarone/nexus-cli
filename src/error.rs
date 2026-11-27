@@ -1,5 +1,7 @@
 use std::fmt;
 
+// Some variants are only constructed by one platform's code.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub enum PlatformError {
     DeviceNotFound,

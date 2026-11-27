@@ -15,6 +15,7 @@ pub struct TextStyle {
     pub bg: Rgb,
     /// Font height in pixels.
     pub px_height: u32,
+    #[allow(dead_code)]
     pub align: Align,
     /// Font family; `None` is the system UI font.
     pub font: Option<String>,
