@@ -523,9 +523,9 @@ fn a_tap_on_the_screen_reaches_the_configured_instance() {
     // SAFETY: the descriptor points to static data.
     unsafe { registry.add("test", [0; 4], &descriptor) };
     let cfg = Config::parse(
-        "screens:\n  a:\n    sections:\n\
-         \x20     - {name: t, width: 100, type: textlabel, text: x}\n\
-         \x20     - {name: b, width: 30, plugin: whole, config: {k: v}}\n",
+        "screens:\n  a:\n\
+         \x20   t: {width: 100, type: textlabel, text: x}\n\
+         \x20   b: {width: 30, plugin: whole, config: {k: v}}\n",
         Path::new("."),
     )
     .unwrap();
@@ -581,7 +581,7 @@ fn pipeline(source: &'static str, visual: &'static str, select: &str) -> Instanc
     let cfg = Config::parse(
         &format!(
             "sources:\n  s: {{plugin: {source}, update-interval: 0.1, config: {{k: v}}}}\n\
-             screens:\n  a:\n    sections: [{{name: v, width: {WIDTH}, plugin: {visual}, source: {select}}}]\n"
+             screens:\n  a:\n    v: {{width: {WIDTH}, plugin: {visual}, source: {select}}}\n"
         ),
         Path::new("."),
     )
@@ -700,8 +700,8 @@ fn stacked_visuals_share_a_source_and_draw_on_their_own_rows() {
     register(&mut registry, "shared-visual", PluginKind::VISUAL);
     let cfg = Config::parse(
         "sources:\n  s: {plugin: shared-source}\n\
-         screens:\n  a:\n    sections:\n\
-         \x20     - name: both\n        width: 30\n        spacing: bottom\n        stack:\n\
+         screens:\n  a:\n\
+         \x20   both:\n      width: 30\n      spacing: bottom\n      stack:\n\
          \x20         - {plugin: shared-visual, source: s.total, height: 10}\n\
          \x20         - {plugin: shared-visual, source: s.count, height: 20}\n",
         Path::new("."),

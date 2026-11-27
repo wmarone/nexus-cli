@@ -224,7 +224,7 @@ mod tests {
     }
 
     fn cfg(sections: &str) -> Config {
-        Config::parse(&format!("screens:\n  a:\n    sections:\n{sections}"), Path::new(".")).unwrap()
+        Config::parse(&format!("screens:\n  a:\n{sections}"), Path::new(".")).unwrap()
     }
 
     fn px(frame: &[u8], x: usize, y: usize) -> Rgb {
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn layout_is_left_to_right() {
-        let c = cfg("      - {name: a, width: 100, plugin: p}\n      - {name: b, width: 30, plugin: p}\n");
+        let c = cfg("    a: {width: 100, plugin: p}\n    b: {width: 30, plugin: p}\n");
         let l = layout(&c.screens[0]);
         assert_eq!((l[0].x, l[0].w), (0, 100));
         assert_eq!((l[1].x, l[1].w, l[1].h), (100, 30, 48));
@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn unused_width_stays_background() {
-        let c = cfg("      - {name: a, width: 100, plugin: p}\n");
+        let c = cfg("    a: {width: 100, plugin: p}\n");
         let bg: Vec<u8> = [10, 20, 30, 255].repeat(NEXUS_FRAME_BYTES / 4);
         let f = render_screen(&c.screens[0], &bg, &[], &mut Recorder::default()).unwrap();
         assert_eq!(px(&f, 500, 24), Rgb(30, 20, 10));
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn plugin_sections_show_a_placeholder_and_flags_stand_out() {
-        let c = cfg("      - {name: a, width: 100, plugin: one}\n      - {name: b, width: 100, plugin: two}\n");
+        let c = cfg("    a: {width: 100, plugin: one}\n    b: {width: 100, plugin: two}\n");
         let flags = [Flag {
             place: Place::Section { screen: "a".into(), section: "b".into(), item: None },
             plugin: "two".into(),
@@ -274,8 +274,8 @@ mod tests {
     #[test]
     fn label_text_defaults_and_overrides() {
         let c = cfg(
-            "      - {name: plain, width: 100, type: textlabel, text: yo}\n\
-             \x20     - {name: styled, width: 100, type: textlabel, text: Hi, font: Consolas, size: 20, color: '#ff0000'}\n",
+            "    plain: {width: 100, type: textlabel, text: yo}\n\
+             \x20   styled: {width: 100, type: textlabel, text: Hi, font: Consolas, size: 20, color: '#ff0000'}\n",
         );
         let mut rec = Recorder::default();
         render(&c, &mut rec);
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn stack_items_are_drawn_where_they_are_placed() {
         let c = cfg(
-            "      - name: s\n        width: 100\n        stack:\n\
+            "    s:\n      width: 100\n      stack:\n\
              \x20         - {type: textlabel, text: tiny, height: 10}\n\
              \x20         - {plugin: p, height: 20}\n\
              \x20         - {type: textlabel, text: big, height: 12, size: 30}\n",
@@ -337,7 +337,7 @@ mod tests {
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&data).unwrap();
 
-        let c = cfg(&format!("      - {{name: p, width: 10, type: image, path: '{}'}}\n", path.display()));
+        let c = cfg(&format!("    p: {{width: 10, type: image, path: '{}'}}\n", path.display()));
         let bg: Vec<u8> = [255, 0, 0, 255].repeat(NEXUS_FRAME_BYTES / 4); // blue
         let f = render_screen(&c.screens[0], &bg, &[], &mut Recorder::default()).unwrap();
         // Centered in a 10x48 section: image x 3..7, y 23..25.

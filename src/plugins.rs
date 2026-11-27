@@ -585,15 +585,15 @@ mod tests {
              \x20 good: {plugin: src}\n\
              \x20 gone: {plugin: nope}\n\
              \x20 wrong: {plugin: btn}\n\
-             screens:\n  a:\n    sections:\n\
-             \x20     - {name: ok-button, width: 10, plugin: btn}\n\
-             \x20     - {name: ok-visual, width: 10, plugin: vis, source: good.total}\n\
-             \x20     - {name: missing, width: 10, plugin: nope}\n\
-             \x20     - {name: shown-source, width: 10, plugin: src}\n\
-             \x20     - {name: fed-button, width: 10, plugin: btn, source: good}\n\
-             \x20     - {name: starved, width: 10, plugin: vis, source: [good, gone.x]}\n\
-             \x20     - {name: text, width: 10, type: textlabel, text: t}\n\
-             \x20     - {name: pile, width: 10, stack: [{plugin: vis, height: 10}, {plugin: btn, height: 10}]}\n",
+             screens:\n  a:\n\
+             \x20   ok-button: {width: 10, plugin: btn}\n\
+             \x20   ok-visual: {width: 10, plugin: vis, source: good.total}\n\
+             \x20   missing: {width: 10, plugin: nope}\n\
+             \x20   shown-source: {width: 10, plugin: src}\n\
+             \x20   fed-button: {width: 10, plugin: btn, source: good}\n\
+             \x20   starved: {width: 10, plugin: vis, source: [good, gone.x]}\n\
+             \x20   text: {width: 10, type: textlabel, text: t}\n\
+             \x20   pile: {width: 10, stack: [{plugin: vis, height: 10}, {plugin: btn, height: 10}]}\n",
             Path::new("."),
         )
         .unwrap();

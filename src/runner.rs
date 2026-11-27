@@ -158,7 +158,7 @@ mod tests {
 
     fn app() -> App {
         let c = Config::parse(
-            "screens:\n  a:\n    sections:\n      - {name: A, width: 100, plugin: p}\n",
+            "screens:\n  a:\n    A: {width: 100, plugin: p}\n",
             Path::new("."),
         )
         .unwrap();

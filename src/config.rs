@@ -185,11 +185,9 @@ struct RawGeneral {
     background: Option<PathBuf>,
 }
 
+/// A screen is a map of section name to section, left to right.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawScreen {
-    sections: Vec<RawSection>,
-}
+struct RawScreen(Ordered<RawSection>);
 
 /// A YAML map read in file order, rejecting repeated names.
 struct Ordered<T>(Vec<(String, T)>);
@@ -206,6 +204,9 @@ trait Entry {
 }
 impl Entry for RawScreen {
     const WHAT: &'static str = "screen";
+}
+impl Entry for RawSection {
+    const WHAT: &'static str = "section";
 }
 impl Entry for RawSource {
     const WHAT: &'static str = "source";
@@ -246,8 +247,7 @@ enum RawType {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSection {
-    // Sections only.
-    name: Option<String>,
+    // Sections only. A section's name is its key in the screen.
     width: Option<u32>,
     stack: Option<Vec<RawSection>>,
     spacing: Option<Spacing>,
@@ -348,21 +348,17 @@ fn validate(raw: RawConfig, base: &Path) -> Result<Config, ConfigError> {
     }
     let mut screens = Vec::new();
     for (name, rs) in raw.screens.0 {
-        if rs.sections.is_empty() {
-            return err(format!("screen '{name}': 'sections' must not be empty"));
+        if rs.0.0.is_empty() {
+            return err(format!("screen '{name}': must not be empty; it needs at least one section"));
         }
         let mut sections: Vec<Section> = Vec::new();
         let mut total = 0u32;
-        for (i, r) in rs.sections.into_iter().enumerate() {
+        for (i, (section_name, r)) in rs.0.0.into_iter().enumerate() {
             let number = i + 1;
-            let section_name = r.name.clone().unwrap_or_default();
             if section_name.trim().is_empty() {
-                return err(format!("screen '{name}', section {number}: 'name' is required and must not be empty"));
+                return err(format!("screen '{name}', section {number}: the section name must not be empty"));
             }
             let at = format!("screen '{name}', section {number} ('{section_name}')");
-            if sections.iter().any(|s| s.name == section_name) {
-                return err(format!("{at}: duplicate section name in this screen"));
-            }
             let Some(width) = r.width else {
                 return err(format!("{at}: 'width' is required"));
             };
@@ -462,7 +458,6 @@ fn build_entry(
     resolve: &impl Fn(PathBuf) -> PathBuf,
 ) -> Result<(u32, Kind), ConfigError> {
     let section_keys = [
-        ("name", r.name.is_some()),
         ("width", r.width.is_some()),
         ("stack", r.stack.is_some()),
         ("spacing", r.spacing.is_some()),
@@ -648,28 +643,26 @@ general:
   background: bg.gif
 screens:
   main:
-    sections:
-      - name: pic
-        width: 160
-        type: image
-        path: pics/a.png
-      - name: go
-        width: 160
-        type: textlabel
-        text: Edit
-        color: "#f80"
-      - name: cpu
-        width: 320
-        type: textlabel
-        text: load
-        size: 20
+    pic:
+      width: 160
+      type: image
+      path: pics/a.png
+    go:
+      width: 160
+      type: textlabel
+      text: Edit
+      color: "#f80"
+    cpu:
+      width: 320
+      type: textlabel
+      text: load
+      size: 20
   secondary:
-    sections:
-      - name: label
-        width: 100
-        type: textlabel
-        text: hello
-        font: Consolas
+    label:
+      width: 100
+      type: textlabel
+      text: hello
+      font: Consolas
 "##;
 
     #[test]
@@ -690,36 +683,34 @@ screens:
 
     #[test]
     fn text_defaults_stay_unset() {
-        let c = parse("screens:\n  a:\n    sections:\n      - {name: t, width: 50, type: textlabel, text: hi}\n")
+        let c = parse("screens:\n  a:\n    t: {width: 50, type: textlabel, text: hi}\n")
             .unwrap();
         let Kind::TextLabel { style, .. } = only(&c.screens[0].sections[0]) else { panic!() };
         assert_eq!(*style, TextSpec::default());
     }
 
     #[test]
-    fn original_duplicate_section_keys_are_rejected() {
-        let e = err_of(
-            "screens:\n  main:\n    section:\n      name: a\n    section:\n      name: b\n",
-        );
-        assert!(e.contains("section"), "{e}");
+    fn duplicate_section_keys_are_rejected() {
+        let e = err_of("screens:\n  main:\n    a: {width: 50, plugin: p}\n    a: {width: 50, plugin: p}\n");
+        assert!(e.contains("duplicate section 'a'"), "{e}");
     }
 
     #[test]
     fn duplicate_screen_rejected() {
         let e = err_of(
-            "screens:\n  a:\n    sections: [{name: x, width: 50, plugin: p}]\n  a:\n    sections: [{name: x, width: 50, plugin: p}]\n",
+            "screens:\n  a:\n    x: {width: 50, plugin: p}\n  a:\n    x: {width: 50, plugin: p}\n",
         );
         assert!(e.contains("duplicate"), "{e}");
     }
 
     #[test]
     fn width_limits() {
-        let one = |w: u32| format!("screens:\n  a:\n    sections: [{{name: x, width: {w}, plugin: p}}]\n");
+        let one = |w: u32| format!("screens:\n  a:\n    x: {{width: {w}, plugin: p}}\n");
         assert!(parse(&one(10)).is_ok());
         assert!(parse(&one(640)).is_ok());
         assert!(err_of(&one(9)).contains("width 9"));
         assert!(err_of(&one(641)).contains("width 641"));
-        let sum = "screens:\n  a:\n    sections:\n      - {name: x, width: 320, plugin: p}\n      - {name: y, width: 321, plugin: p}\n";
+        let sum = "screens:\n  a:\n    x: {width: 320, plugin: p}\n    y: {width: 321, plugin: p}\n";
         let e = err_of(sum);
         assert!(e.contains("641 px") && e.contains("screen 'a'"), "{e}");
         let exact = sum.replace("321", "320");
@@ -728,7 +719,7 @@ screens:
 
     #[test]
     fn missing_and_misplaced_fields() {
-        let sec = |body: &str| format!("screens:\n  a:\n    sections:\n      - {{name: x, width: 50, {body}}}\n");
+        let sec = |body: &str| format!("screens:\n  a:\n    x: {{width: 50, {body}}}\n");
         assert!(err_of(&sec("type: image")).contains("'path' is required"));
         assert!(err_of(&sec("type: textlabel")).contains("'text' is required"));
         // Graphs and data displays are visual plugins now.
@@ -746,7 +737,7 @@ screens:
 
     #[test]
     fn text_options_validated() {
-        let sec = |body: &str| format!("screens:\n  a:\n    sections:\n      - {{name: x, width: 50, type: textlabel, text: t, {body}}}\n");
+        let sec = |body: &str| format!("screens:\n  a:\n    x: {{width: 50, type: textlabel, text: t, {body}}}\n");
         assert!(parse(&sec("color: '#abcdef', size: 6")).is_ok());
         assert!(parse(&sec("color: 'ABC', size: 48")).is_ok());
         assert!(err_of(&sec("size: 5")).contains("size 5"));
@@ -759,8 +750,9 @@ screens:
     #[test]
     fn structural_errors() {
         assert!(err_of("screens: {}\n").contains("at least one screen"));
-        assert!(err_of("screens:\n  a:\n    sections: []\n").contains("must not be empty"));
-        assert!(err_of("screens:\n  a:\n    sections: [{name: x, width: 50, plugin: p}, {name: x, width: 50, plugin: p}]\n").contains("duplicate section name"));
+        assert!(err_of("screens:\n  a: {}\n").contains("must not be empty"));
+        assert!(err_of("screens:\n  a:\n    x: {width: 50, plugin: p}\n    x: {width: 50, plugin: p}\n").contains("duplicate section 'x'"));
+        assert!(err_of("screens:\n  a:\n    '': {width: 50, plugin: p}\n").contains("section name must not be empty"));
         assert!(err_of("general: {}\n").contains("screens"));
         assert!(err_of("bogus: 1\nscreens: {}\n").contains("bogus"));
     }
@@ -774,21 +766,20 @@ sources:
     plugin: network-throughput
 screens:
   main:
-    sections:
-      - name: go
-        width: 160
-        plugin: winbuttons
-        config:
-          target: notepad.exe
-          color: "#f80"
-      - name: graph
-        width: 320
-        plugin: histogram
-        source: cpu.total
-      - name: both
-        width: 160
-        plugin: spectrum
-        source: [cpu, net.up.fast]
+    go:
+      width: 160
+      plugin: winbuttons
+      config:
+        target: notepad.exe
+        color: "#f80"
+    graph:
+      width: 320
+      plugin: histogram
+      source: cpu.total
+    both:
+      width: 160
+      plugin: spectrum
+      source: [cpu, net.up.fast]
 "##;
 
     #[test]
@@ -814,7 +805,7 @@ screens:
     #[test]
     fn plugin_sections_and_sources_are_validated() {
         let sec = |body: &str| {
-            format!("sources:\n  cpu: {{plugin: p}}\nscreens:\n  a:\n    sections:\n      - {{name: x, width: 50, {body}}}\n")
+            format!("sources:\n  cpu: {{plugin: p}}\nscreens:\n  a:\n    x: {{width: 50, {body}}}\n")
         };
         let check = |body: &str, want: &str| {
             let e = err_of(&sec(body));
@@ -834,7 +825,7 @@ screens:
         check("type: textlabel, text: t, config: {a: 1}", "'config' only applies");
         check("type: textlabel, text: t, source: cpu", "'source' does not apply");
 
-        let source = |body: &str| format!("sources:\n  {body}\nscreens:\n  a:\n    sections: [{{name: x, width: 50, plugin: p}}]\n");
+        let source = |body: &str| format!("sources:\n  {body}\nscreens:\n  a:\n    x: {{width: 50, plugin: p}}\n");
         let check = |body: &str, want: &str| {
             let e = err_of(&source(body));
             assert!(e.contains(want), "{body}: {e}");
@@ -880,15 +871,15 @@ screens:
     fn stacks_parse() {
         let c = parse(
             "sources:\n  net: {plugin: n}\n\
-             screens:\n  a:\n    sections:\n\
-             \x20     - name: network\n\
-             \x20       width: 320\n\
-             \x20       spacing: just\n\
-             \x20       stack:\n\
+             screens:\n  a:\n\
+             \x20   network:\n\
+             \x20     width: 320\n\
+             \x20     spacing: just\n\
+             \x20     stack:\n\
              \x20         - {plugin: histogram, source: net.up, height: 20}\n\
              \x20         - {type: textlabel, text: down, height: 10}\n\
              \x20         - {type: image, path: a.png, height: 12}\n\
-             \x20     - {name: centred, width: 20, stack: [{plugin: p, height: 20}]}\n",
+             \x20   centred: {width: 20, stack: [{plugin: p, height: 20}]}\n",
         )
         .unwrap();
         let s = &c.screens[0].sections[0];
@@ -906,7 +897,7 @@ screens:
     #[test]
     fn stacks_are_validated() {
         let check = |body: &str, want: &str| {
-            let e = err_of(&format!("screens:\n  a:\n    sections:\n      - {{name: x, width: 50, {body}}}\n"));
+            let e = err_of(&format!("screens:\n  a:\n    x: {{width: 50, {body}}}\n"));
             assert!(e.contains("section 1 ('x')") && e.contains(want), "{body}: {e}");
         };
         let entry = "{plugin: p, height: 10}";
@@ -919,9 +910,9 @@ screens:
         check(&format!("plugin: p, stack: [{entry}]"), "'plugin' goes in the stack's entries");
         check(&format!("color: red, stack: [{entry}]"), "'color' goes in the stack's entries");
         // Caught while reading, so the message gives the place its own way.
-        let e = err_of(&format!("screens:\n  a:\n    sections: [{{name: x, width: 50, spacing: middle, stack: [{entry}]}}]\n"));
-        assert!(e.contains("sections[0].spacing") && e.contains("middle"), "{e}");
-        for key in ["name: n", "width: 20", "spacing: top", "stack: []"] {
+        let e = err_of(&format!("screens:\n  a:\n    x: {{width: 50, spacing: middle, stack: [{entry}]}}\n"));
+        assert!(e.contains("x.spacing") && e.contains("middle"), "{e}");
+        for key in ["width: 20", "spacing: top", "stack: []"] {
             let name = key.split(':').next().unwrap();
             let body = format!("stack: [{{plugin: p, height: 10, {key}}}]");
             check(&body, &format!("'{name}' does not apply to a stack entry"));
@@ -930,10 +921,11 @@ screens:
     }
 
     #[test]
-    fn sections_need_a_name_and_a_width() {
-        let one = |body: &str| format!("screens:\n  a:\n    sections: [{{{body}}}]\n");
-        assert!(err_of(&one("width: 50, plugin: p")).contains("section 1: 'name' is required"));
-        assert!(err_of(&one("name: x, plugin: p")).contains("'width' is required"));
+    fn sections_need_a_width() {
+        let one = |body: &str| format!("screens:\n  a:\n    x: {{{body}}}\n");
+        assert!(err_of(&one("plugin: p")).contains("'width' is required"));
+        // `name` is no longer a key: a section is named by its key.
+        assert!(err_of(&one("name: x, width: 50, plugin: p")).contains("unknown field `name`"));
     }
 
     #[test]
@@ -943,7 +935,7 @@ screens:
         let yaml = dir.join("c.yaml");
         std::fs::write(
             &yaml,
-            "screens:\n  a:\n    sections: [{name: x, width: 50, type: image, path: missing.gif}]\n",
+            "screens:\n  a:\n    x: {width: 50, type: image, path: missing.gif}\n",
         )
         .unwrap();
         let e = Config::load(&yaml).unwrap_err().0;

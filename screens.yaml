@@ -15,47 +15,46 @@ sources:
 # Screens are listed in swipe order and wrap around.
 screens:
     main:
-        # Sections are laid out left to right. Each is 10..=640 px wide and
-        # the widths on one screen may total at most 640, or the config is
-        # rejected.
-        sections:
-            - name: "logo"
-              width: 160
-              # A section has a `type` (image or textlabel) or a `plugin`, or
-              # a `stack` of them.
-              type: "image"
-              path: "amuro-char-48.gif"
-            - name: "launch"
-              width: 160
-              # Buttons come from plugins. This one needs winbuttons.dll in
-              # the `plugins` folder next to nexus-cli.exe.
-              plugin: "winbuttons"
-              # Settings for the plugin.
-              config:
-                  # win30, win31, win95 (default) or win7
-                  style: "win31"
-                  verb: "run"
-                  target: "notepad.exe"
-                  text: "Notepad"
-                  # Defaults: the system UI font, 30 px, black.
-                  font: "Segoe UI"
-                  size: 20
-                  color: "#000000"
-            - name: "cpu"
-              width: 320
-              # Needs histogram.dll.
-              plugin: "histogram"
-              # `cpu.total` for all processors, or `cpu.core0` and so on.
-              source: "cpu.total"
-              config:
-                  # bars (default) or smooth
-                  style: "bars"
+        # A screen is a map of section name to section, laid out left to right
+        # in the order written. Each section is 10..=640 px wide and the widths
+        # on one screen may total at most 640, or the config is rejected. Names
+        # must be unique within a screen.
+        logo:
+            width: 160
+            # A section has a `type` (image or textlabel) or a `plugin`, or a
+            # `stack` of them.
+            type: "image"
+            path: "amuro-char-48.gif"
+        launch:
+            width: 160
+            # Buttons come from plugins. This one needs winbuttons.dll in the
+            # `plugins` folder next to nexus-cli.exe.
+            plugin: "winbuttons"
+            # Settings for the plugin.
+            config:
+                # win30, win31, win95 (default) or win7
+                style: "win31"
+                verb: "run"
+                target: "notepad.exe"
+                text: "Notepad"
+                # Defaults: the system UI font, 30 px, black.
+                font: "Segoe UI"
+                size: 20
+                color: "#000000"
+        cpu:
+            width: 320
+            # Needs histogram.dll.
+            plugin: "histogram"
+            # `cpu.total` for all processors, or `cpu.core0` and so on.
+            source: "cpu.total"
+            config:
+                # bars (default) or smooth
+                style: "bars"
     secondary:
-        sections:
-            - name: "more"
-              width: 640
-              type: "textlabel"
-              text: "more to come"
-              # font, size and color are optional; defaults are the system UI
-              # font, 30 px, white.
-              color: "#80c0ff"
+        more:
+            width: 640
+            type: "textlabel"
+            text: "more to come"
+            # font, size and color are optional; defaults are the system UI
+            # font, 30 px, white.
+            color: "#80c0ff"

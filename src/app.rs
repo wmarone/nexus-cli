@@ -456,10 +456,10 @@ mod tests {
     /// One screen of three outlined boxes, 100 px each.
     fn app() -> App {
         let c = Config::parse(
-            "screens:\n  a:\n    sections:\n\
-             \x20     - {name: A, width: 100, plugin: p}\n\
-             \x20     - {name: B, width: 100, plugin: p}\n\
-             \x20     - {name: C, width: 100, plugin: p}\n",
+            "screens:\n  a:\n\
+             \x20   A: {width: 100, plugin: p}\n\
+             \x20   B: {width: 100, plugin: p}\n\
+             \x20   C: {width: 100, plugin: p}\n",
             Path::new("."),
         )
         .unwrap();
@@ -534,9 +534,9 @@ mod tests {
     fn nav_app() -> App {
         let c = Config::parse(
             "screens:\n\
-             \x20 a:\n    sections: [{name: x, width: 640, plugin: p}]\n\
-             \x20 b:\n    sections: [{name: x, width: 300, plugin: p}]\n\
-             \x20 c:\n    sections: [{name: x, width: 100, plugin: p}]\n",
+             \x20 a:\n    x: {width: 640, plugin: p}\n\
+             \x20 b:\n    x: {width: 300, plugin: p}\n\
+             \x20 c:\n    x: {width: 100, plugin: p}\n",
             Path::new("."),
         )
         .unwrap();
@@ -725,11 +725,11 @@ mod tests {
     fn plugin_app() -> App {
         let c = Config::parse(
             "screens:\n\
-             \x20 a:\n    sections:\n\
-             \x20     - {name: b, width: 100, plugin: p}\n\
-             \x20     - {name: v, width: 100, plugin: p}\n\
-             \x20     - {name: s, width: 100, plugin: p}\n\
-             \x20 z:\n    sections: [{name: x, width: 640, plugin: p}]\n",
+             \x20 a:\n\
+             \x20   b: {width: 100, plugin: p}\n\
+             \x20   v: {width: 100, plugin: p}\n\
+             \x20   s: {width: 100, plugin: p}\n\
+             \x20 z:\n    x: {width: 640, plugin: p}\n",
             Path::new("."),
         )
         .unwrap();
@@ -765,9 +765,9 @@ mod tests {
     #[test]
     fn stacked_pictures_land_on_their_own_rows() {
         let c = Config::parse(
-            "screens:\n  a:\n    sections:\n\
-             \x20     - {name: gap, width: 100, plugin: p}\n\
-             \x20     - {name: s, width: 100, spacing: just, stack: [{plugin: p, height: 10}, {plugin: p, height: 20}]}\n",
+            "screens:\n  a:\n\
+             \x20   gap: {width: 100, plugin: p}\n\
+             \x20   s: {width: 100, spacing: just, stack: [{plugin: p, height: 10}, {plugin: p, height: 20}]}\n",
             Path::new("."),
         )
         .unwrap();

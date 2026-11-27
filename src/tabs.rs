@@ -172,7 +172,7 @@ mod tests {
     use super::*;
 
     /// Tabs and spaces mixed, lined up for 8-column tab stops, with CRLF ends.
-    const MIXED: &str = "screens:\r\n    a:\r\n        sections:\r\n            - name: x\r\n              width: 50\r\n              plugin: q\r\n\t    - name: y\r\n\t      width: 60\r\n\t      plugin: p\r\n\t      config:\r\n\t\t style: \"a\tb\"\r\n\t\r\n";
+    const MIXED: &str = "screens:\r\n    a:\r\n        x:\r\n            width: 50\r\n            plugin: q\r\n\ty:\r\n\t    width: 60\r\n\t    plugin: p\r\n\t    config:\r\n\t\t style: \"a\tb\"\r\n\t\r\n";
 
     fn fixed(text: &str) -> Result<String, &'static str> {
         replace(text, Path::new("."))
@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn only_tabs_in_the_indentation_are_found() {
-        assert_eq!(lines_with_tabs(MIXED), [7, 8, 9, 10, 11, 12]);
+        assert_eq!(lines_with_tabs(MIXED), [6, 7, 8, 9, 10, 11]);
         assert_eq!(lines_with_tabs("a:\n  -\tb: 1\n"), [2], "after a list dash");
         assert!(lines_with_tabs("a:\t1\nb: \"x\ty\"\nc: -1\t# note\t\nd: [-\t]\n").is_empty());
     }
@@ -189,7 +189,7 @@ mod tests {
     fn mixed_indentation_is_replaced_at_the_width_that_works() {
         assert!(Config::parse(MIXED, Path::new(".")).is_err());
         let out = fixed(MIXED).unwrap();
-        assert!(out.contains("\r\n            - name: y\r\n              width: 60\r\n"), "{out:?}");
+        assert!(out.contains("\r\n        y:\r\n            width: 60\r\n"), "{out:?}");
         assert!(out.contains("style: \"a\tb\"\r\n"), "a tab inside a value stays");
         assert!(lines_with_tabs(&out).is_empty());
         assert_eq!(out.matches("\r\n").count(), MIXED.matches("\r\n").count());
@@ -199,9 +199,9 @@ mod tests {
 
     #[test]
     fn indentation_made_only_of_tabs_is_replaced() {
-        let text = "screens:\n\ta:\n\t\tsections:\n\t\t\t- name: x\n\t\t\t  width: 50\n\t\t\t  plugin: q\n";
+        let text = "screens:\n\ta:\n\t\tx:\n\t\t\twidth: 50\n\t\t\tplugin: q\n";
         let out = fixed(text).unwrap();
-        assert!(out.contains("\n            - name: x\n              width: 50\n"), "four columns: {out:?}");
+        assert!(out.contains("\n        x:\n            width: 50\n"), "four columns: {out:?}");
     }
 
     #[test]

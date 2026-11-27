@@ -78,7 +78,9 @@ and none if input or messages are redirected.
 ### Config file
 
 `--config` takes a YAML file describing screens of sections, laid out left to
-right ([`screens.yaml`](screens.yaml) is a sample). A section is 10 to 640 px
+right in the order written ([`screens.yaml`](screens.yaml) is a sample). Each
+screen is a map of section name to section, and names are unique within a
+screen. A section is 10 to 640 px
 wide and shows an image (`type: image`), a label (`type: textlabel`), a plugin,
 or a stack of these.
 
@@ -87,7 +89,7 @@ or a stack of these.
 Images, labels and visuals can share a section, one above the other:
 
 ```yaml
-- name: cores
+cores:
   width: 320
   spacing: just
   stack:
@@ -127,7 +129,7 @@ All buttons and scroll bars are plugins. Build them in
 folder. A button that runs a program looks like this:
 
 ```yaml
-- name: notepad
+notepad:
   width: 160
   plugin: winbuttons
   config:
@@ -145,13 +147,12 @@ sources:
     update-interval: 1     # seconds, 0.1 to 3600; default 5
 screens:
   main:
-    sections:
-      - name: graph
-        width: 320
-        plugin: histogram
-        source: cpu.total  # or `cpu`, or a list
-        config:
-          style: smooth
+    graph:
+      width: 320
+      plugin: histogram
+      source: cpu.total  # or `cpu`, or a list
+      config:
+        style: smooth
 ```
 
 The application polls each source at once and then every `update-interval`, and
