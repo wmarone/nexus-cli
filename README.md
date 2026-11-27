@@ -13,11 +13,15 @@ Windows is the supported platform. Linux compiles but is a stub for now.
 .\nexus-cli.exe --play .\spinner.gif
 .\nexus-cli.exe -p .\clip.webp
 .\nexus-cli.exe --play .\spinner.gif --text "Now playing"
+.\nexus-cli.exe --config .\screens.yaml
+.\nexus-cli.exe -c .\screens.yaml
 .\nexus-cli.exe --help
 .\nexus-cli.exe --version
 ```
 
-At least one of `--text` and `--play` is required. They can be combined.
+One of `--text`, `--play` or `--config` is required. `--text` and `--play` can
+be combined. `--config` cannot be combined with either (see
+[Config file](#config-file)).
 
 ### `--text`
 
